@@ -591,7 +591,7 @@ int RootNoteMakerProcessor::drainCapturedNotes()
 
 juce::MidiFile RootNoteMakerProcessor::buildMidiFile (ExportWhat what) const
 {
-    constexpr int tpq = 960;
+    static constexpr int tpq = 960;
     juce::MidiFile file;
     file.setTicksPerQuarterNote (tpq);
     juce::MidiMessageSequence seq;
