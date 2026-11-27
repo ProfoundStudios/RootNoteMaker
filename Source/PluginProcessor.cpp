@@ -42,7 +42,8 @@ juce::String notesToString (const std::vector<rnm::Note>& notes)
 {
     juce::StringArray parts;
     for (const auto& n : notes)
-        parts.add (juce::String (n.pitch) + ":" + juce::String (n.start, 4) + ":" + juce::String (n.length, 4) + ":" + juce::String (n.velocity));
+        parts.add (juce::String (n.pitch) + ":" + juce::String (n.start, 4) + ":" + juce::String (n.length, 4) + ":" + juce::String (n.velocity)
+                   + (n.style >= 0 ? ":" + juce::String (n.style) : juce::String()));
     return parts.joinIntoString (";");
 }
 
@@ -59,6 +60,7 @@ std::vector<rnm::Note> notesFromString (const juce::String& s)
         n.start = juce::jmax (0.0, f[1].getDoubleValue());
         n.length = juce::jmax (0.0625, f[2].getDoubleValue());
         n.velocity = f.size() > 3 ? juce::jlimit (1, 127, f[3].getIntValue()) : 100;
+        n.style = f.size() > 4 ? juce::jlimit (-1, (int) rnm::styleLibrary().size() - 1, f[4].getIntValue()) : -1;
         out.push_back (n);
     }
     return out;
@@ -70,7 +72,7 @@ RootNoteMakerProcessor::RootNoteMakerProcessor()
       apvts (*this, nullptr, "RootNoteMaker", createLayout())
 {
     for (auto* id : { ParamIDs::key, ParamIDs::scale, ParamIDs::style, ParamIDs::voicing, ParamIDs::bass, ParamIDs::bars,
-                      ParamIDs::hearRoots, ParamIDs::hearChords })
+                      ParamIDs::hearRoots, ParamIDs::hearChords, ParamIDs::hearMelody, ParamIDs::hearCounter })
         apvts.addParameterListener (id, this);
     rebuild (true);
 }
@@ -80,7 +82,7 @@ RootNoteMakerProcessor::~RootNoteMakerProcessor()
     *alive = false;
     cancelPendingUpdate();
     for (auto* id : { ParamIDs::key, ParamIDs::scale, ParamIDs::style, ParamIDs::voicing, ParamIDs::bass, ParamIDs::bars,
-                      ParamIDs::hearRoots, ParamIDs::hearChords })
+                      ParamIDs::hearRoots, ParamIDs::hearChords, ParamIDs::hearMelody, ParamIDs::hearCounter })
         apvts.removeParameterListener (id, this);
 }
 
@@ -101,6 +103,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout RootNoteMakerProcessor::crea
                                                   AudioParameterFloatAttributes().withLabel ("dB")));
     l.add (std::make_unique<AudioParameterFloat> (ParameterID { ParamIDs::reverb, 1 }, "Reverb", NormalisableRange<float> (0.0f, 1.0f, 0.01f), 0.25f));
     l.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::midiOut, 1 }, "MIDI out", false));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::hearMelody, 1 }, "Hear counter melody", true));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::hearCounter, 1 }, "Hear counter chords", true));
     return l;
 }
 
@@ -117,9 +121,58 @@ bool RootNoteMakerProcessor::isBusesLayoutSupported (const BusesLayout& layouts)
 
 // ---- Model ---------------------------------------------------------------------------
 
+const std::vector<rnm::Note>& RootNoteMakerProcessor::getNotes (Lane lane) const
+{
+    switch (lane)
+    {
+        case Lane::roots: return roots;
+        case Lane::chords: return chordNotes;
+        case Lane::melody: return melodyNotes;
+        case Lane::counter: return counterNotes;
+    }
+    return roots;
+}
+
+std::vector<rnm::Note>& RootNoteMakerProcessor::laneRef (Lane lane)
+{
+    return const_cast<std::vector<rnm::Note>&> (getNotes (lane));
+}
+
+RootNoteMakerProcessor::Snapshot RootNoteMakerProcessor::snapshotModel() const
+{
+    return { roots, chordNotes, melodyNotes, counterNotes, chordsEdited, melodyAuto, counterAuto,
+             paramIndex (ParamIDs::key), paramIndex (ParamIDs::scale), paramIndex (ParamIDs::bars) };
+}
+
+void RootNoteMakerProcessor::restoreModel (const Snapshot& s)
+{
+    roots = s.roots;
+    chordNotes = s.chords;
+    melodyNotes = s.melody;
+    counterNotes = s.counter;
+    chordsEdited = s.edited;
+    melodyAuto = s.melodyAuto;
+    counterAuto = s.counterAuto;
+    restoring = true;
+    auto set = [this] (const char* id, int index) {
+        if (paramIndex (id) != index)
+        {
+            auto* p = apvts.getParameter (id);
+            p->setValueNotifyingHost (p->convertTo0to1 ((float) index));
+        }
+    };
+    set (ParamIDs::key, s.keyParam);
+    set (ParamIDs::scale, s.scaleParam);
+    set (ParamIDs::bars, s.barsParam);
+    restoring = false;
+    cancelPendingUpdate();
+    regenerateOnUpdate = false;
+    rebuild (false);
+}
+
 void RootNoteMakerProcessor::pushUndo()
 {
-    undoStack.push_back ({ roots, chordNotes, chordsEdited });
+    undoStack.push_back (snapshotModel());
     if (undoStack.size() > 200)
         undoStack.erase (undoStack.begin());
     redoStack.clear();
@@ -131,34 +184,33 @@ void RootNoteMakerProcessor::setNotes (Lane lane, std::vector<rnm::Note> notes, 
         return;
     if (undoable)
         pushUndo();
-    if (lane == Lane::roots)
+    laneRef (lane) = std::move (notes);
+    switch (lane)
     {
-        roots = std::move (notes);
-        rebuild (! chordsEdited);
-    }
-    else
-    {
-        chordNotes = std::move (notes);
-        chordsEdited = true;
-        rebuild (false);
+        case Lane::roots: rebuild (! chordsEdited); break;
+        case Lane::chords: chordsEdited = true; rebuild (false); break;
+        case Lane::melody: melodyAuto = false; publishSnapshot(); sendChangeMessage(); break;
+        case Lane::counter: counterAuto = false; publishSnapshot(); sendChangeMessage(); break;
     }
 }
 
 void RootNoteMakerProcessor::clearLane (Lane lane)
 {
     pushUndo();
+    laneRef (lane).clear();
     if (lane == Lane::roots)
     {
-        roots.clear();
         chordsEdited = false;
         rebuild (true);
+        return;
     }
-    else
-    {
-        chordNotes.clear();
+    if (lane == Lane::chords)
         chordsEdited = true;
-        rebuild (false);
-    }
+    if (lane == Lane::melody)
+        melodyAuto = false;
+    if (lane == Lane::counter)
+        counterAuto = false;
+    rebuild (false);
 }
 
 void RootNoteMakerProcessor::generate()
@@ -172,26 +224,343 @@ void RootNoteMakerProcessor::undo()
 {
     if (undoStack.empty())
         return;
-    redoStack.push_back ({ roots, chordNotes, chordsEdited });
+    redoStack.push_back (snapshotModel());
     auto s = undoStack.back();
     undoStack.pop_back();
-    roots = s.roots;
-    chordNotes = s.chords;
-    chordsEdited = s.edited;
-    rebuild (false);
+    restoreModel (s);
 }
 
 void RootNoteMakerProcessor::redo()
 {
     if (redoStack.empty())
         return;
-    undoStack.push_back ({ roots, chordNotes, chordsEdited });
+    undoStack.push_back (snapshotModel());
     auto s = redoStack.back();
     redoStack.pop_back();
-    roots = s.roots;
-    chordNotes = s.chords;
-    chordsEdited = s.edited;
+    restoreModel (s);
+}
+
+// ---- Per-chord styles ---------------------------------------------------------------------
+
+void RootNoteMakerProcessor::setRootStyle (double rootStart, int style)
+{
+    auto it = std::find_if (roots.begin(), roots.end(), [rootStart] (const rnm::Note& n) { return std::abs (n.start - rootStart) < 1e-6; });
+    if (it == roots.end() || it->style == style)
+        return;
+    pushUndo();
+    it->style = style;
+    if (! chordsEdited)
+    {
+        rebuild (true);
+        return;
+    }
+    // Chords were edited by hand: replace only this chord's notes.
+    const double a = it->start, b = it->end();
+    const auto p = rnm::generate (roots, currentKey(), paramIndex (ParamIDs::style), genOptions());
+    std::vector<rnm::Note> kept;
+    for (const auto& n : chordNotes)
+        if (! (n.start >= a - 1e-9 && n.start < b - 1e-9))
+            kept.push_back (n);
+    for (const auto& n : p.notes)
+        if (n.start >= a - 1e-9 && n.start < b - 1e-9)
+            kept.push_back (n);
+    chordNotes = kept;
     rebuild (false);
+}
+
+std::vector<RootNoteMakerProcessor::ChordOption> RootNoteMakerProcessor::getChordOptions (double rootStart) const
+{
+    std::vector<ChordOption> out;
+    auto sorted = roots;
+    std::sort (sorted.begin(), sorted.end(), [] (const rnm::Note& a, const rnm::Note& b) { return a.start < b.start; });
+    for (size_t i = 0; i < sorted.size(); ++i)
+        if (std::abs (sorted[i].start - rootStart) < 1e-6)
+        {
+            const auto key = currentKey();
+            for (int s = 0; s < (int) rnm::styleLibrary().size(); ++s)
+                out.push_back ({ s, juce::String (rnm::styleChord (s, sorted, i, key).name()) });
+            break;
+        }
+    return out;
+}
+
+// ---- Harmonizer -------------------------------------------------------------------------------
+
+void RootNoteMakerProcessor::setHarmonyStyle (Lane lane, int style)
+{
+    if (lane == Lane::melody)
+        melodyStyle = juce::jlimit (0, (int) rnm::melodyStyleNames().size() - 1, style);
+    else
+        counterStyle = juce::jlimit (0, (int) rnm::counterChordStyleNames().size() - 1, style);
+    sendChangeMessage();
+}
+
+void RootNoteMakerProcessor::generateHarmony (Lane lane, bool newIdea)
+{
+    pushUndo();
+    if (lane == Lane::melody)
+    {
+        if (newIdea)
+            ++melodySeed;
+        melodyAuto = true;
+    }
+    else
+    {
+        if (newIdea)
+            ++counterSeed;
+        counterAuto = true;
+    }
+    refreshHarmony();
+    publishSnapshot();
+    sendChangeMessage();
+}
+
+void RootNoteMakerProcessor::refreshHarmony()
+{
+    if (! melodyAuto && ! counterAuto)
+        return;
+    const auto chords = rnm::harmonyChords (roots, chordNotes);
+    const auto key = currentKey();
+    if (melodyAuto)
+        melodyNotes = rnm::counterMelody (chords, key, melodyStyle, melodySeed);
+    if (counterAuto)
+        counterNotes = rnm::counterChords (chords, key, counterStyle, counterSeed, melodyNotes);
+}
+
+// ---- Song parts -------------------------------------------------------------------------------
+
+void RootNoteMakerProcessor::useGridAsSongSource()
+{
+    songSource = roots;
+    songSourceKey = currentKey();
+    rebuild (false);
+}
+
+juce::String RootNoteMakerProcessor::getSongSourceSummary() const
+{
+    const auto& src = songSource.empty() ? roots : songSource;
+    if (src.empty())
+        return "Enter a progression first.";
+    const auto key = songSource.empty() ? currentKey() : songSourceKey;
+    auto sorted = src;
+    std::sort (sorted.begin(), sorted.end(), [] (const rnm::Note& a, const rnm::Note& b) { return a.start < b.start; });
+    juce::StringArray names;
+    for (const auto& r : sorted)
+        names.add (rnm::pitchClassName (r.pitch));
+    return "From " + names.joinIntoString (" ") + " in " + juce::String (rnm::shortKeyName (key));
+}
+
+void RootNoteMakerProcessor::loadSection (int index)
+{
+    if (! juce::isPositiveAndBelow (index, (int) sections.size()))
+        return;
+    const auto sec = sections[(size_t) index];
+    if (songSource.empty())
+    {
+        songSource = roots;
+        songSourceKey = currentKey();
+    }
+    pushUndo();
+    roots = sec.roots;
+    chordsEdited = false;
+    // The section's key becomes the chords' key; the pattern grows to fit it.
+    restoring = true;
+    auto set = [this] (const char* id, int idx) {
+        auto* p = apvts.getParameter (id);
+        p->beginChangeGesture();
+        p->setValueNotifyingHost (p->convertTo0to1 ((float) idx));
+        p->endChangeGesture();
+    };
+    set (ParamIDs::key, sec.key.tonic);
+    set (ParamIDs::scale, sec.key.scale + 1);
+    const double beats = sec.lengthBeats();
+    int barsIdx = 4;
+    for (int i = 0; i < 5; ++i)
+        if (barValues[i] * hostBeatsPerBar.load() >= beats - 1e-9)
+        {
+            barsIdx = i;
+            break;
+        }
+    set (ParamIDs::bars, barsIdx);
+    restoring = false;
+    cancelPendingUpdate();
+    regenerateOnUpdate = false;
+    rebuild (true);
+}
+
+rnm::Progression RootNoteMakerProcessor::sectionProgression (int index) const
+{
+    if (! juce::isPositiveAndBelow (index, (int) sections.size()))
+        return {};
+    const auto& sec = sections[(size_t) index];
+    return rnm::generate (sec.roots, sec.key, paramIndex (ParamIDs::style), genOptions());
+}
+
+juce::MidiFile RootNoteMakerProcessor::buildSectionMidiFile (int index) const
+{
+    constexpr int tpq = 960;
+    juce::MidiFile file;
+    file.setTicksPerQuarterNote (tpq);
+    juce::MidiMessageSequence seq;
+    if (juce::isPositiveAndBelow (index, (int) sections.size()))
+    {
+        seq.addEvent (juce::MidiMessage::textMetaEvent (3, juce::String (sections[(size_t) index].name)), 0.0);
+        seq.addEvent (juce::MidiMessage::tempoMetaEvent ((int) std::lround (60000000.0 / hostBpm.load())), 0.0);
+        for (const auto& n : sectionProgression (index).notes)
+        {
+            seq.addEvent (juce::MidiMessage::noteOn (1, n.pitch, (juce::uint8) juce::jlimit (1, 127, n.velocity)), n.start * tpq);
+            seq.addEvent (juce::MidiMessage::noteOff (1, n.pitch), std::max (n.start * tpq + 1.0, n.end() * tpq - 1.0));
+        }
+    }
+    seq.sort();
+    seq.updateMatchedPairs();
+    file.addTrack (seq);
+    return file;
+}
+
+juce::File RootNoteMakerProcessor::writeSectionMidiToTempFile (int index) const
+{
+    if (! juce::isPositiveAndBelow (index, (int) sections.size()))
+        return {};
+    auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("RootNoteMaker");
+    dir.createDirectory();
+    const auto& sec = sections[(size_t) index];
+    auto f = dir.getChildFile (juce::File::createLegalFileName ("RootNoteMaker - " + juce::String (sec.name) + " - "
+                                                                + juce::String (rnm::shortKeyName (sec.key))) + ".mid");
+    f.deleteFile();
+    juce::FileOutputStream out (f);
+    if (! out.openedOk() || ! buildSectionMidiFile (index).writeTo (out))
+        return {};
+    return f;
+}
+
+// ---- MIDI import --------------------------------------------------------------------------------
+
+bool RootNoteMakerProcessor::importMidiFile (const juce::File& f, juce::String& error)
+{
+    juce::FileInputStream in (f);
+    juce::MidiFile mf;
+    if (! in.openedOk() || ! mf.readFrom (in))
+    {
+        error = "Couldn't read " + f.getFileName() + " as a MIDI file.";
+        return false;
+    }
+    return importMidi (mf, error);
+}
+
+bool RootNoteMakerProcessor::importMidi (const juce::MidiFile& mfIn, juce::String& error)
+{
+    juce::MidiFile mf (mfIn);
+    const double tpq = mf.getTimeFormat() > 0 ? (double) mf.getTimeFormat() : 960.0;
+    std::vector<rnm::Note> notes;
+    for (int t = 0; t < mf.getNumTracks(); ++t)
+    {
+        juce::MidiMessageSequence seq (*mf.getTrack (t));
+        seq.updateMatchedPairs();
+        for (int i = 0; i < seq.getNumEvents(); ++i)
+        {
+            const auto* e = seq.getEventPointer (i);
+            if (! e->message.isNoteOn() || e->message.getChannel() == 10)
+                continue;
+            const double a = e->message.getTimeStamp() / tpq;
+            const double b = e->noteOffObject != nullptr ? e->noteOffObject->message.getTimeStamp() / tpq : a + 1.0;
+            notes.push_back ({ e->message.getNoteNumber(), a, std::max (0.0625, b - a), e->message.getVelocity() });
+        }
+    }
+    if (notes.empty())
+    {
+        error = "The MIDI file has no notes.";
+        return false;
+    }
+    std::sort (notes.begin(), notes.end(), [] (const rnm::Note& x, const rnm::Note& y) { return x.start < y.start || (x.start == y.start && x.pitch < y.pitch); });
+    // Move the first bar with notes to the start of the pattern.
+    const double beatsPerBar = hostBeatsPerBar.load();
+    const double offset = std::floor (notes.front().start / beatsPerBar + 1e-9) * beatsPerBar;
+    for (auto& n : notes)
+        n.start -= offset;
+
+    // Group notes that start together (within a 1/16) into onsets.
+    const double grid = getSnapBeats();
+    std::vector<rnm::Note> newRoots;
+    bool hasChords = false;
+    for (size_t i = 0; i < notes.size();)
+    {
+        size_t j = i;
+        int lowest = notes[i].pitch;
+        double longest = notes[i].length;
+        while (j < notes.size() && notes[j].start - notes[i].start < 0.25)
+        {
+            lowest = std::min (lowest, notes[j].pitch);
+            longest = std::max (longest, notes[j].length);
+            ++j;
+        }
+        hasChords = hasChords || j - i >= 3;
+        const double start = std::round (notes[i].start / grid) * grid;
+        newRoots.push_back ({ lowest, start, std::max (grid, std::round (longest / grid) * grid), 100 });
+        i = j;
+    }
+    // One root at a time: each root lasts until the next one starts.
+    std::vector<rnm::Note> mono;
+    for (size_t i = 0; i < newRoots.size(); ++i)
+    {
+        auto r = newRoots[i];
+        if (! mono.empty() && r.start < mono.back().start + 1e-9)
+            continue; // same grid slot
+        if (i + 1 < newRoots.size() && newRoots[i + 1].start > r.start + 1e-9)
+            r.length = std::min (r.length, newRoots[i + 1].start - r.start);
+        mono.push_back (r);
+    }
+    for (auto& r : mono)
+    {
+        while (r.pitch > 64) r.pitch -= 12;
+        while (r.pitch < 28) r.pitch += 12;
+    }
+
+    pushUndo();
+    double endBeat = 0.0;
+    for (const auto& r : mono)
+        endBeat = std::max (endBeat, r.end());
+    restoring = true;
+    int barsIdx = 4;
+    for (int i = 0; i < 5; ++i)
+        if (barValues[i] * beatsPerBar >= endBeat - 1e-9)
+        {
+            barsIdx = i;
+            break;
+        }
+    auto* bp = apvts.getParameter (ParamIDs::bars);
+    bp->setValueNotifyingHost (bp->convertTo0to1 ((float) barsIdx));
+    restoring = false;
+    cancelPendingUpdate();
+    regenerateOnUpdate = false;
+
+    roots = mono;
+    if (hasChords)
+    {
+        chordNotes = notes;
+        chordsEdited = true;
+    }
+    else
+        chordsEdited = false;
+    songSource.clear();
+    rebuild (! hasChords);
+    return true;
+}
+
+// ---- Circle of fifths ---------------------------------------------------------------------------
+
+void RootNoteMakerProcessor::setBridgeKey (std::optional<rnm::Key> k)
+{
+    bridgeKey = k;
+    rebuild (false);
+}
+
+rnm::GenOptions RootNoteMakerProcessor::genOptions() const
+{
+    rnm::GenOptions opt;
+    opt.voicing = (rnm::Voicing) paramIndex (ParamIDs::voicing);
+    opt.addBass = apvts.getRawParameterValue (ParamIDs::bass)->load() > 0.5f;
+    return opt;
 }
 
 bool RootNoteMakerProcessor::isAutoScale() const { return paramIndex (ParamIDs::scale) == 0; }
@@ -242,7 +611,13 @@ std::vector<ChordLabel> RootNoteMakerProcessor::getChordLabels() const
     {
         const auto& p = previews[(size_t) juce::jlimit (0, (int) previews.size() - 1, paramIndex (ParamIDs::style))];
         for (const auto& c : p.chords)
-            out.push_back ({ c.start, c.length, juce::String (c.chord.name()) });
+        {
+            int own = -1;
+            for (const auto& r : sorted)
+                if (std::abs (r.start - c.start) < 1e-6 && r.pitch == c.rootPitch)
+                    own = r.style;
+            out.push_back ({ c.start, c.length, juce::String (c.chord.name()), own });
+        }
         return out;
     }
     // Edited chords: name whatever is sounding over each root.
@@ -254,7 +629,7 @@ std::vector<ChordLabel> RootNoteMakerProcessor::getChordLabels() const
             if (n.start <= probe && n.end() > probe)
                 pitches.push_back (n.pitch);
         if (! pitches.empty())
-            out.push_back ({ r.start, r.length, juce::String (rnm::identifyChord (pitches, rnm::pitchClass (r.pitch))) });
+            out.push_back ({ r.start, r.length, juce::String (rnm::identifyChord (pitches, rnm::pitchClass (r.pitch))), r.style });
     }
     return out;
 }
@@ -262,6 +637,8 @@ std::vector<ChordLabel> RootNoteMakerProcessor::getChordLabels() const
 void RootNoteMakerProcessor::parameterChanged (const juce::String& id, float)
 {
     // May be called on the audio thread: do the work on the message thread.
+    if (restoring)
+        return;
     if (id == ParamIDs::key || id == ParamIDs::scale || id == ParamIDs::style || id == ParamIDs::voicing || id == ParamIDs::bass)
         regenerateOnUpdate = true;
     triggerAsyncUpdate();
@@ -283,12 +660,15 @@ void RootNoteMakerProcessor::rebuild (bool regenerateChords)
 {
     matches = rnm::detectScales (roots, 40);
     const auto key = currentKey();
-    rnm::GenOptions opt;
-    opt.voicing = (rnm::Voicing) paramIndex (ParamIDs::voicing);
-    opt.addBass = apvts.getRawParameterValue (ParamIDs::bass)->load() > 0.5f;
+    const auto opt = genOptions();
     previews = rnm::generateAll (roots, key, opt);
     if (regenerateChords && ! chordsEdited)
         chordNotes = previews[(size_t) juce::jlimit (0, (int) previews.size() - 1, paramIndex (ParamIDs::style))].notes;
+    refreshHarmony();
+    if (songSource.empty())
+        sections = rnm::songSections (roots, key, bridgeKey);
+    else
+        sections = rnm::songSections (songSource, songSourceKey, bridgeKey);
     publishSnapshot();
     sendChangeMessage();
 }
@@ -310,6 +690,10 @@ void RootNoteMakerProcessor::publishSnapshot()
             if (! doubled)
                 s->notes.push_back (r);
         }
+    if (apvts.getRawParameterValue (ParamIDs::hearMelody)->load() > 0.5f)
+        s->notes.insert (s->notes.end(), melodyNotes.begin(), melodyNotes.end());
+    if (apvts.getRawParameterValue (ParamIDs::hearCounter)->load() > 0.5f)
+        s->notes.insert (s->notes.end(), counterNotes.begin(), counterNotes.end());
     std::sort (s->notes.begin(), s->notes.end(), [] (const rnm::Note& a, const rnm::Note& b) { return a.start < b.start; });
     s->version = ++snapshotVersion;
     const juce::SpinLock::ScopedLockType sl (snapLock);
@@ -596,7 +980,8 @@ juce::MidiFile RootNoteMakerProcessor::buildMidiFile (ExportWhat what) const
     file.setTicksPerQuarterNote (tpq);
     juce::MidiMessageSequence seq;
     const double bpm = hostBpm.load();
-    seq.addEvent (juce::MidiMessage::textMetaEvent (3, what == ExportWhat::roots ? "Roots" : "Chords"), 0.0);
+    const char* trackName = what == ExportWhat::roots ? "Roots" : what == ExportWhat::melody ? "Counter melody" : what == ExportWhat::counter ? "Counter chords" : "Chords";
+    seq.addEvent (juce::MidiMessage::textMetaEvent (3, trackName), 0.0);
     seq.addEvent (juce::MidiMessage::tempoMetaEvent ((int) std::lround (60000000.0 / bpm)), 0.0);
     const int num = juce::jlimit (1, 32, (int) std::lround (hostBeatsPerBar.load()));
     seq.addEvent (juce::MidiMessage::timeSignatureMetaEvent (num, 4), 0.0);
@@ -614,6 +999,10 @@ juce::MidiFile RootNoteMakerProcessor::buildMidiFile (ExportWhat what) const
         add (chordNotes);
     else if (what == ExportWhat::roots)
         add (roots);
+    else if (what == ExportWhat::melody)
+        add (melodyNotes);
+    else if (what == ExportWhat::counter)
+        add (counterNotes);
     else
     {
         add (chordNotes);
@@ -642,7 +1031,10 @@ juce::File RootNoteMakerProcessor::writeMidiToTempFile (ExportWhat what) const
     dir.createDirectory();
     const auto key = currentKey();
     const juce::String styleName = rnm::styleLibrary()[(size_t) juce::jlimit (0, (int) rnm::styleLibrary().size() - 1, paramIndex (ParamIDs::style))].name;
-    juce::String name = what == ExportWhat::roots ? "Roots" : (chordsEdited ? juce::String ("Chords (edited)") : styleName);
+    juce::String name = what == ExportWhat::roots ? juce::String ("Roots")
+                      : what == ExportWhat::melody ? juce::String ("Counter melody - ") + rnm::melodyStyleNames()[(size_t) melodyStyle]
+                      : what == ExportWhat::counter ? juce::String ("Counter chords - ") + rnm::counterChordStyleNames()[(size_t) counterStyle]
+                      : (chordsEdited ? juce::String ("Chords (edited)") : styleName);
     name = juce::File::createLegalFileName ("RootNoteMaker - " + juce::String (key.name()) + " - " + name
                                             + (what == ExportWhat::both ? " + roots" : ""));
     auto f = dir.getChildFile (name + ".mid");
@@ -659,6 +1051,17 @@ void RootNoteMakerProcessor::getStateInformation (juce::MemoryBlock& destData)
     pat.setProperty ("roots", notesToString (roots), nullptr);
     pat.setProperty ("chords", notesToString (chordNotes), nullptr);
     pat.setProperty ("edited", chordsEdited, nullptr);
+    pat.setProperty ("melody", notesToString (melodyNotes), nullptr);
+    pat.setProperty ("counter", notesToString (counterNotes), nullptr);
+    pat.setProperty ("melodyAuto", melodyAuto, nullptr);
+    pat.setProperty ("counterAuto", counterAuto, nullptr);
+    pat.setProperty ("melodyStyle", melodyStyle, nullptr);
+    pat.setProperty ("counterStyle", counterStyle, nullptr);
+    pat.setProperty ("melodySeed", (int) melodySeed, nullptr);
+    pat.setProperty ("counterSeed", (int) counterSeed, nullptr);
+    pat.setProperty ("songSource", notesToString (songSource), nullptr);
+    pat.setProperty ("songSourceKey", songSourceKey.tonic * 1000 + songSourceKey.scale, nullptr);
+    pat.setProperty ("bridgeKey", bridgeKey ? bridgeKey->tonic * 1000 + bridgeKey->scale : -1, nullptr);
     state.appendChild (pat, nullptr);
     juce::MemoryOutputStream out (destData, false);
     state.writeToStream (out);
@@ -680,6 +1083,22 @@ void RootNoteMakerProcessor::setStateInformation (const void* data, int sizeInBy
         roots = notesFromString (pat.getProperty ("roots").toString());
         chordNotes = notesFromString (pat.getProperty ("chords").toString());
         chordsEdited = (bool) pat.getProperty ("edited", false);
+        melodyNotes = notesFromString (pat.getProperty ("melody").toString());
+        counterNotes = notesFromString (pat.getProperty ("counter").toString());
+        melodyAuto = (bool) pat.getProperty ("melodyAuto", false);
+        counterAuto = (bool) pat.getProperty ("counterAuto", false);
+        melodyStyle = juce::jlimit (0, (int) rnm::melodyStyleNames().size() - 1, (int) pat.getProperty ("melodyStyle", 0));
+        counterStyle = juce::jlimit (0, (int) rnm::counterChordStyleNames().size() - 1, (int) pat.getProperty ("counterStyle", 0));
+        melodySeed = (uint32_t) (int) pat.getProperty ("melodySeed", 1);
+        counterSeed = (uint32_t) (int) pat.getProperty ("counterSeed", 1);
+        songSource = notesFromString (pat.getProperty ("songSource").toString());
+        const int sk = pat.getProperty ("songSourceKey", 0);
+        songSourceKey = { juce::jlimit (0, 11, sk / 1000), juce::jlimit (0, (int) rnm::scaleLibrary().size() - 1, sk % 1000) };
+        const int bk = pat.getProperty ("bridgeKey", -1);
+        if (bk >= 0)
+            bridgeKey = rnm::Key { juce::jlimit (0, 11, bk / 1000), juce::jlimit (0, (int) rnm::scaleLibrary().size() - 1, bk % 1000) };
+        else
+            bridgeKey.reset();
     }
     undoStack.clear();
     redoStack.clear();

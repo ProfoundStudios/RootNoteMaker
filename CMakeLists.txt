@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.22)
 # plugin whose DLL dependencies are missing).
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-project(RootNoteMaker VERSION 0.1.0 LANGUAGES C CXX)
+project(RootNoteMaker VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -31,7 +31,9 @@ endif()
 add_library(RootNoteMakerCore STATIC
     Source/core/Theory.cpp
     Source/core/Generator.cpp
-    Source/core/PianoSynth.cpp)
+    Source/core/PianoSynth.cpp
+    Source/core/Harmonizer.cpp
+    Source/core/Song.cpp)
 target_include_directories(RootNoteMakerCore PUBLIC Source/core)
 set_target_properties(RootNoteMakerCore PROPERTIES POSITION_INDEPENDENT_CODE ON)
 

@@ -1,5 +1,7 @@
 // Tests for the theory core, the generator, the pattern player and the piano.
 #include "../Source/core/Generator.h"
+#include "../Source/core/Harmonizer.h"
+#include "../Source/core/Song.h"
 #include "../Source/core/PatternPlayer.h"
 #include "../Source/core/PianoSynth.h"
 
@@ -263,8 +265,111 @@ static void pianoTests()
     check (p.activeVoices() == PianoSynth::maxVoices, "voice stealing caps polyphony");
 }
 
+static void perChordStyleTests()
+{
+    std::printf ("Per-chord styles\n");
+    const Key cMaj = key (0, "Major (Ionian)");
+    auto r = roots ({ 57, 53, 48, 55 }); // A F C G
+    check (names (generate (r, cMaj, 0)) == "Am  F  C  G", "all triads: " + names (generate (r, cMaj, 0)));
+    r[1].style = 5; // Ninths on the F only
+    r[3].style = 3; // Sevenths on the G only
+    const auto p = generate (r, cMaj, 0);
+    check (names (p) == "Am  Fmaj9  C  G7", "F has its own style, G its own, the rest follow the pattern: " + names (p));
+    check (p.chords[1].style == 5 && p.chords[0].style == 0, "chord events record the style used");
+}
+
+static void harmonizerTests()
+{
+    std::printf ("Harmonizer\n");
+    const Key cMaj = key (0, "Major (Ionian)");
+    const auto r = roots ({ 57, 53, 48, 55 });
+    const auto prog = generate (r, cMaj, 3);
+    const auto hc = harmonyChords (r, prog.notes);
+    check (hc.size() == 4 && hc[0].pcs.size() == 4, "harmony view: 4 chords, Am7 has 4 pitch classes");
+    for (int style = 0; style < (int) melodyStyleNames().size(); ++style)
+    {
+        const auto m = counterMelody (hc, cMaj, style, 1);
+        bool inKey = ! m.empty(), inRange = true, strongOnChord = true, ordered = true;
+        int maxLeap = 0;
+        for (size_t i = 0; i < m.size(); ++i)
+        {
+            inKey = inKey && cMaj.contains (m[i].pitch);
+            inRange = inRange && m[i].pitch >= 67 && m[i].pitch <= 88;
+            if (i > 0)
+            {
+                maxLeap = std::max (maxLeap, std::abs (m[i].pitch - m[i - 1].pitch));
+                ordered = ordered && m[i].start >= m[i - 1].start - 1e-9 && m[i - 1].end() <= m[i].start + 1e-9;
+            }
+            if (std::fmod (m[i].start, 1.0) < 1e-9 && m[i].velocity == 100)
+            {
+                const auto& c = hc[std::min<size_t> (3, (size_t) (m[i].start / 4.0))];
+                strongOnChord = strongOnChord && std::find (c.pcs.begin(), c.pcs.end(), pitchClass (m[i].pitch)) != c.pcs.end();
+            }
+        }
+        check (inKey && inRange && strongOnChord && ordered && maxLeap <= 12,
+               melodyStyleNames()[(size_t) style] + ": " + std::to_string (m.size()) + " notes, in key and range, chord tones on strong beats, one line, max leap " + std::to_string (maxLeap));
+    }
+    const auto m1 = counterMelody (hc, cMaj, 0, 1), m2 = counterMelody (hc, cMaj, 0, 2);
+    check (! (m1 == m2), "a new seed gives a different idea");
+    std::string line;
+    for (size_t i = 0; i < std::min<size_t> (10, m1.size()); ++i)
+        line += midiNoteName (m1[i].pitch) + " ";
+    std::printf ("    hook: %s...\n", line.c_str());
+
+    for (int style = 0; style < (int) counterChordStyleNames().size(); ++style)
+    {
+        const auto c = counterChords (hc, cMaj, style, 1, m1);
+        bool ok = ! c.empty();
+        for (const auto& n : c)
+            ok = ok && n.pitch >= 55 && n.pitch <= 96 && n.length > 0.0 && cMaj.contains (n.pitch);
+        check (ok, counterChordStyleNames()[(size_t) style] + ": " + std::to_string (c.size()) + " notes, in key and register");
+    }
+    const auto thirds = counterChords (hc, cMaj, 3, 1, m1);
+    check (thirds.size() == m1.size(), "3rds: one harmony note per melody note");
+}
+
+static void songTests()
+{
+    std::printf ("Song parts and related keys\n");
+    const Key cMaj = key (0, "Major (Ionian)");
+    const auto secs = songSections (roots ({ 57, 53, 48, 55 }), cMaj);
+    check (secs.size() == 6, std::to_string (secs.size()) + " song parts");
+    for (const auto& s : secs)
+        std::printf ("    %-11s %-38s %s\n", s.name.c_str(), generate (s.roots, s.key, 0).summary().c_str(), s.description.c_str());
+    check (generate (secs[1].roots, secs[1].key, 0).summary() == "C  G  Am  F", "chorus starts on the tonic: " + generate (secs[1].roots, secs[1].key, 0).summary());
+    check (generate (secs[2].roots, secs[2].key, 0).summary() == "Dm  Em  F  G", "pre-chorus ends on V");
+    check (generate (secs[3].roots, secs[3].key, 0).summary() == "Ab  Bb  F  G", "bridge borrows bVI and bVII");
+    check (secs[4].roots.size() == 2 && secs[4].roots[0].length == 8.0, "intro: two long chords");
+    check (generate (secs[5].roots, secs[5].key, 0).summary() == "C  G  F  C", "outro ends IV - I");
+    bool bass = true;
+    for (size_t i = 1; i < secs.size(); ++i)
+        for (const auto& n : secs[i].roots)
+            bass = bass && n.pitch >= 38 && n.pitch <= 52;
+    check (bass, "section roots sit in the bass register");
+
+    const auto bridged = songSections (roots ({ 57, 53, 48, 55 }), cMaj, Key { 7, findScale ("Major (Ionian)") });
+    const auto& b = bridged[3];
+    check (b.key.tonic == 7 && generate (b.roots, b.key, 0).summary() == "Em  C  D  G", "bridge in G (dominant key): " + generate (b.roots, b.key, 0).summary() + " - " + b.description);
+
+    const auto rel = relatedKeys (cMaj);
+    std::string names;
+    for (const auto& k : rel)
+        names += shortKeyName (k.key) + " ";
+    check (names == "Am G Em F Dm Cm D Bb ", "C major's related keys: " + names);
+    check (rel[1].sharedNotes == 6 && rel[0].sharedNotes == 7, "G shares 6 notes with C, Am all 7");
+    std::string piv;
+    for (const auto& c : rel[1].pivotChords)
+        piv += c + " ";
+    check (piv == "C Em G Am ", "pivot chords C -> G: " + piv);
+    check (relatedKeys (key (9, "Natural Minor (Aeolian)"))[0].key.tonic == 0, "A minor's relative is C major");
+    check (circlePosition (7) == 1 && circlePosition (5) == 11, "circle positions");
+}
+
 int main()
 {
+    perChordStyleTests();
+    harmonizerTests();
+    songTests();
     scaleLibraryTests();
     namingTests();
     diatonicTests();

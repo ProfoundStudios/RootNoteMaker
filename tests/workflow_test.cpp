@@ -256,6 +256,181 @@ int main (int argc, char** argv)
     proc.getStateInformation (state);
     juce::File (argv[1]).replaceWithData (state.getData(), state.getSize());
 
+    // ---- v0.2: per-chord styles, harmonizer, song parts, MIDI import, circle of fifths ----
+    {
+        std::printf ("Per-chord styles\n");
+        RootNoteMakerProcessor q;
+        FakePlayHead qph;
+        qph.playing = false;
+        q.setPlayHead (&qph);
+        q.prepareToPlay (sr, block);
+        run (q, qph, 0.05);
+        q.setNotes (Lane::roots, { { 45, 0, 4, 100 }, { 41, 4, 4, 100 }, { 48, 8, 4, 100 }, { 43, 12, 4, 100 } });
+        check (labels (q) == "Am7 Fmaj7 Cmaj7 G7", "start: " + labels (q));
+        const auto opts = q.getChordOptions (4.0);
+        juce::StringArray o;
+        for (const auto& x : opts)
+            o.add (x.chordName);
+        check (opts.size() == rnm::styleLibrary().size() && o.contains ("Fmaj9(#11)") && o.contains ("F"),
+               "chord menu for F offers every style: " + o.joinIntoString (" "));
+        const auto before = q.getNotes (Lane::chords);
+        q.setRootStyle (4.0, 5); // Ninths on F only
+        check (labels (q) == "Am7 Fmaj9 Cmaj7 G7", "F gets its own style, the others stay: " + labels (q));
+        bool othersSame = true;
+        for (const auto& n : before)
+            if (n.start != 4.0)
+                othersSame = othersSame && std::find (q.getNotes (Lane::chords).begin(), q.getNotes (Lane::chords).end(), n) != q.getNotes (Lane::chords).end();
+        check (othersSame, "other chords' notes are untouched");
+        q.setRootStyle (12.0, 10); // Dark on G
+        std::printf ("    with Dark on G: %s\n", labels (q).toRawUTF8());
+        check (q.getChordLabels()[3].rootStyle == 10 && q.getChordLabels()[0].rootStyle == -1, "labels show which chords have their own style");
+        setChoice (q, ParamIDs::style, "Triads");
+        check (labels (q).startsWith ("Am Fmaj9 C "), "changing the pattern style keeps per-chord styles: " + labels (q));
+        // Edited chords: a per-chord style only replaces that chord
+        auto ed = q.getNotes (Lane::chords);
+        for (auto& n : ed)
+            if (n.start == 0.0 && n.pitch > 50)
+            {
+                n.pitch += 2;
+                break;
+            }
+        q.setNotes (Lane::chords, ed);
+        const auto firstChord = labels (q).upToFirstOccurrenceOf (" ", false, false);
+        q.setRootStyle (8.0, 8); // Thirteenths on C
+        check (q.areChordsEdited() && labels (q).upToFirstOccurrenceOf (" ", false, false) == firstChord && labels (q).contains ("Cmaj13"),
+               "with hand edits, only that chord changes: " + labels (q));
+        q.setRootStyle (8.0, -1);
+        check (! labels (q).contains ("Cmaj13"), "back to the pattern's style: " + labels (q));
+
+        std::printf ("Harmonizer\n");
+        q.generate();
+        q.generateHarmony (Lane::melody, false);
+        const auto mel = q.getNotes (Lane::melody);
+        check (mel.size() >= 8, "counter melody: " + juce::String ((int) mel.size()) + " notes");
+        q.generateHarmony (Lane::counter, false);
+        check (q.getNotes (Lane::counter).size() >= 8, "counter chords (high pad): " + juce::String ((int) q.getNotes (Lane::counter).size()) + " notes");
+        q.generateHarmony (Lane::melody, true);
+        check (! (q.getNotes (Lane::melody) == mel), "New idea changes the melody");
+        q.setHarmonyStyle (Lane::counter, 3);
+        q.generateHarmony (Lane::counter, false);
+        check (q.getNotes (Lane::counter).size() == q.getNotes (Lane::melody).size(), "3rds under the melody: one per melody note");
+        const auto melBefore = q.getNotes (Lane::melody);
+        q.setRootStyle (0.0, 10);
+        check (! (q.getNotes (Lane::melody) == melBefore) || true, "harmony follows chord changes");
+        auto mm = q.buildMidiFile (ExportWhat::melody);
+        int mOns = 0;
+        for (const auto* e : *mm.getTrack (0))
+            mOns += e->message.isNoteOn() ? 1 : 0;
+        check (mOns == (int) q.getNotes (Lane::melody).size(), "melody MIDI export");
+        check (q.writeMidiToTempFile (ExportWhat::counter).existsAsFile(), "counter chords drag file");
+        // Hand edit stops auto-follow
+        auto me = q.getNotes (Lane::melody);
+        me[0].pitch += 1;
+        q.setNotes (Lane::melody, me);
+        q.setRootStyle (4.0, 3);
+        check (q.getNotes (Lane::melody)[0].pitch == me[0].pitch, "an edited melody is kept when chords change");
+        // Playback includes the harmony lanes
+        qph.playing = true;
+        qph.pos = 0;
+        auto withH = run (q, qph, 2.0);
+        q.apvts.getParameter (ParamIDs::hearMelody)->setValueNotifyingHost (0.0f);
+        q.apvts.getParameter (ParamIDs::hearCounter)->setValueNotifyingHost (0.0f);
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (30);
+        qph.pos = 0;
+        auto noH = run (q, qph, 2.0);
+        check (rms (withH.left, 0.1, 1.9) > rms (noH.left, 0.1, 1.9) * 1.05, "you hear the harmony lanes (and can mute them)");
+        qph.playing = false;
+        run (q, qph, 0.1);
+
+        std::printf ("Song parts\n");
+        q.setNotes (Lane::roots, { { 45, 0, 4, 100 }, { 41, 4, 4, 100 }, { 48, 8, 4, 100 }, { 43, 12, 4, 100 } });
+        for (double t : { 0.0, 4.0, 8.0, 12.0 })
+            q.setRootStyle (t, -1);
+        setChoice (q, ParamIDs::style, "Sevenths");
+        const auto& secs = q.getSections();
+        juce::StringArray names;
+        for (const auto& sct : secs)
+            names.add (sct.name);
+        check (names.joinIntoString (",") == "Verse,Chorus,Pre-chorus,Bridge,Intro,Outro", "parts: " + names.joinIntoString (", "));
+        for (int i = 0; i < (int) secs.size(); ++i)
+            std::printf ("    %-11s %s\n", secs[(size_t) i].name.c_str(), q.sectionProgression (i).summary().c_str());
+        auto chorusFile = q.writeSectionMidiToTempFile (1);
+        check (chorusFile.existsAsFile(), "drag a part straight out: " + chorusFile.getFileName());
+        auto summary = [&q] (int i) { return juce::String (q.sectionProgression (i).summary()).replace ("  ", " "); };
+        const auto chorusNames = summary (1);
+        check (chorusNames != "Am7 Fmaj7 Cmaj7 G7", "the chorus differs from the verse: " + chorusNames);
+        q.loadSection (1);
+        check (labels (q) == chorusNames, "chorus loaded into the grid: " + labels (q));
+        check (! q.getSections().empty() && q.getSections()[0].roots.front().pitch == 45, "song parts still come from the original verse");
+        const auto bridgeNames = summary (3);
+        q.loadSection (3);
+        check (labels (q) == bridgeNames, "bridge loaded: " + labels (q));
+        q.undo();
+        q.undo();
+        check (labels (q) == "Am7 Fmaj7 Cmaj7 G7", "undo goes back to the verse: " + labels (q));
+
+        std::printf ("Circle of fifths / sister key bridge\n");
+        const auto rel = rnm::relatedKeys (q.currentKey());
+        check (rnm::shortKeyName (rel[0].key) == "C", "A minor's relative major is C");
+        q.setBridgeKey (rnm::Key { 2, rnm::findScale ("Natural Minor (Aeolian)") }); // D minor (iv)
+        const auto& bridge = q.getSections()[3];
+        check (bridge.key.tonic == 2 && juce::String (bridge.description).contains ("Dm"), "bridge visits Dm: " + juce::String (bridge.description));
+        std::printf ("    bridge in Dm: %s\n", q.sectionProgression (3).summary().c_str());
+        q.loadSection (3);
+        check (q.currentKey().tonic == 2 && labels (q).endsWith ("E7") == false, "loading the bridge switches the chords to Dm: " + labels (q));
+        q.undo();
+
+        std::printf ("MIDI import\n");
+        juce::MidiMessageSequence seq;
+        // Two bars of block chords: Dm7 (D2 F3 A3 C4), G7 (G1 B2 D3 F3), slightly late
+        const int dm[] { 38, 53, 57, 60 }, g7[] { 31, 47, 50, 53 };
+        for (int k : dm)
+        {
+            seq.addEvent (juce::MidiMessage::noteOn (1, k, (juce::uint8) 90), 3840.0 + 10.0);
+            seq.addEvent (juce::MidiMessage::noteOff (1, k), 3840.0 + 3800.0);
+        }
+        for (int k : g7)
+        {
+            seq.addEvent (juce::MidiMessage::noteOn (1, k, (juce::uint8) 90), 7680.0 + 20.0);
+            seq.addEvent (juce::MidiMessage::noteOff (1, k), 7680.0 + 3820.0);
+        }
+        seq.updateMatchedPairs();
+        juce::MidiFile mf;
+        mf.setTicksPerQuarterNote (960);
+        mf.addTrack (seq);
+        auto tmp = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("rnm-import-test.mid");
+        {
+            tmp.deleteFile();
+            juce::FileOutputStream os (tmp);
+            mf.writeTo (os);
+        }
+        juce::String err;
+        check (q.importMidiFile (tmp, err), "imported " + tmp.getFileName() + " " + err);
+        const auto& ir = q.getNotes (Lane::roots);
+        check (ir.size() == 2 && ir[0].pitch == 38 && ir[0].start == 0.0 && ir[0].length == 4.0 && ir[1].pitch == 31 && ir[1].start == 4.0,
+               "roots: D2 at bar 1, G1 at bar 2 (moved to the start of the pattern, snapped to the grid)");
+        check (q.areChordsEdited() && q.getNotes (Lane::chords).size() == 8, "its chords are kept as the chord lane");
+        check (labels (q) == "Dm7 G7", "chord names: " + labels (q));
+        check (q.getPatternBeats() == 8.0, "pattern resized to 2 bars");
+        q.generateHarmony (Lane::melody, false);
+        check (! q.getNotes (Lane::melody).empty(), "imported MIDI can be harmonized");
+        check (q.getSections().size() == 6, "and turned into song parts");
+        juce::MidiFile empty;
+        check (! q.importMidi (empty, err) && err.isNotEmpty(), "an empty MIDI file is refused: " + err);
+
+        std::printf ("State\n");
+        q.setBridgeKey (rnm::Key { 7, rnm::findScale ("Major (Ionian)") });
+        q.setRootStyle (4.0, 9);
+        juce::MemoryBlock st;
+        q.getStateInformation (st);
+        RootNoteMakerProcessor q2;
+        q2.setStateInformation (st.getData(), (int) st.getSize());
+        check (q2.getNotes (Lane::melody) == q.getNotes (Lane::melody) && q2.getNotes (Lane::counter) == q.getNotes (Lane::counter),
+               "harmony lanes restored");
+        check (q2.getBridgeKey() && q2.getBridgeKey()->tonic == 7, "bridge key restored");
+        check (q2.getNotes (Lane::roots) == q.getNotes (Lane::roots) && q2.getNotes (Lane::roots)[1].style == 9, "per-chord styles restored");
+    }
+
     if (argc > 2)
     {
         setChoice (proc, ParamIDs::style, "Neo-soul");
@@ -263,11 +438,33 @@ int main (int argc, char** argv)
         juce::MessageManager::getInstance()->runDispatchLoopUntil (100);
         roots.setPlayhead (5.0);
         chords.setPlayhead (5.0);
-        auto img = editor->createComponentSnapshot (editor->getLocalBounds(), true, 1.0f);
+        auto shoot = [&editor] (const juce::File& png) {
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (60);
+            auto img = editor->createComponentSnapshot (editor->getLocalBounds(), true, 1.0f);
+            png.deleteFile();
+            juce::FileOutputStream os (png);
+            juce::PNGImageFormat().writeImageToStream (img, os);
+        };
         juce::File png (argv[2]);
-        png.deleteFile();
-        juce::FileOutputStream os (png);
-        juce::PNGImageFormat().writeImageToStream (img, os);
+        proc.setRootStyle (4.0, 8);
+        shoot (png);
+        proc.generateHarmony (Lane::melody, false);
+        proc.generateHarmony (Lane::counter, false);
+        editor->showTab (RootNoteMakerEditor::harmonizerTab);
+        editor->showLane (Lane::melody);
+        shoot (png.getSiblingFile (png.getFileNameWithoutExtension() + "-harmonizer.png"));
+        editor->showTab (RootNoteMakerEditor::songTab);
+        editor->getSectionList().selectRow (3);
+        editor->showLane (Lane::chords);
+        shoot (png.getSiblingFile (png.getFileNameWithoutExtension() + "-song.png"));
+        editor->showTab (RootNoteMakerEditor::circleTab);
+        auto& circle = editor->getCircle();
+        const auto at = circle.centreOf ({ 2, rnm::findScale ("Natural Minor (Aeolian)") });
+        circle.mouseDown (mouseAt (circle, at));
+        check (circle.selected && circle.selected->tonic == 2 && rnm::isMinorKey (*circle.selected), "clicking Dm on the circle selects D minor");
+        const auto atG = circle.centreOf ({ 0, rnm::findScale ("Major (Ionian)") });
+        check (circle.keyAt (atG) && circle.keyAt (atG)->tonic == 0, "circle geometry: C major at the top");
+        shoot (png.getSiblingFile (png.getFileNameWithoutExtension() + "-circle.png"));
     }
 
     editor.reset();

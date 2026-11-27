@@ -432,7 +432,15 @@ Chord diatonicChord (const Key& keyIn, int rootPc, Extension ext)
 
     if (pos == S.end())
     {
-        // Borrowed chord: the quality with the most notes in the key.
+        // Borrowed chord: first from the parallel key (modal interchange: bVI, bVII,
+        // bIII from the parallel minor; II, III, VI from the parallel major) ...
+        const bool maj3 = std::find (S.begin(), S.end(), 4) != S.end();
+        const bool min3 = std::find (S.begin(), S.end(), 3) != S.end();
+        const Key parallel { key.tonic, findScale (min3 && ! maj3 ? "Major (Ionian)" : "Natural Minor (Aeolian)") };
+        if (parallel.contains (c.root))
+            return diatonicChord (parallel, c.root, ext);
+
+        // ... otherwise the quality with the most notes in the key.
         double best = -1e9;
         for (const auto& t : borrowedTemplates (ext))
         {

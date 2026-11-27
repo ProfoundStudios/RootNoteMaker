@@ -4,20 +4,24 @@
 
 #include <juce_gui_extra/juce_gui_extra.h>
 
-// A piano-roll grid for one lane (root notes or chord notes), synced to the
-// pattern length and snapped to the chosen grid (1/1 to 1/8 notes).
+// A piano-roll grid for one lane (root notes, chords, counter melody or counter
+// chords), synced to the pattern length and snapped to the chosen grid.
 //   click         add a note (drag to set its length)
 //   drag          move (time and pitch); drag the right edge to resize
-//   shift-drag    on the chord lane, move the whole chord
+//   shift-drag    move every note that starts with it (a whole chord)
 //   right-click / double-click   delete
+// On the top grid, clicking a chord name opens that chord's style menu.
 class NoteGrid : public juce::Component
 {
 public:
     NoteGrid (RootNoteMakerProcessor& p, Lane lane, int lowPitch, int highPitch);
 
+    void setLane (Lane lane, int lowPitch, int highPitch);
+    Lane getLane() const noexcept { return lane; }
     void refresh();
     void setPlayhead (double beats);
     void setOverlayText (const juce::String& t) { overlay = t; repaint(); }
+    void setShowsChordNames (bool b) { showNames = b; repaint(); }
 
     void paint (juce::Graphics&) override;
     void mouseMove (const juce::MouseEvent&) override;
@@ -28,7 +32,7 @@ public:
     void mouseExit (const juce::MouseEvent&) override;
 
     static constexpr int keyboardWidth = 42;
-    int labelHeight() const noexcept { return lane == Lane::chords ? 24 : 0; }
+    int labelHeight() const noexcept { return showNames ? 24 : 0; }
 
     // Geometry (public for tests)
     juce::Rectangle<int> gridArea() const;
@@ -36,6 +40,8 @@ public:
     float yForPitch (int pitch) const; // top of the row
     double beatAtX (float x) const;
     int pitchAtY (float y) const;
+
+    static juce::Colour laneColour (Lane l);
 
 private:
     enum class Drag
@@ -50,11 +56,14 @@ private:
     void resolveMonoOverlaps (std::vector<rnm::Note>& notes, const std::vector<size_t>& edited) const;
     void auditionStart (int pitch);
     void auditionStop();
+    void showChordMenu (const ChordLabel& label);
 
     RootNoteMakerProcessor& proc;
-    const Lane lane;
-    const int lowPitch, highPitch;
+    Lane lane;
+    int lowPitch, highPitch;
+    bool showNames = false;
     std::vector<rnm::Note> notes;   // shown (a working copy while dragging)
+    std::vector<rnm::Note> ghost;   // the chords, faintly, under the harmony lanes
     std::vector<ChordLabel> labels;
     double patternBeats = 16.0, snap = 1.0, beatsPerBar = 4.0, playhead = -1.0;
 
@@ -77,6 +86,7 @@ public:
     void mouseDrag (const juce::MouseEvent&) override;
     void mouseUp (const juce::MouseEvent&) override { dragging = false; }
     void setEnabledState (bool e) { enabledState = e; repaint(); }
+    void setLabel (const juce::String& l) { label = l; repaint(); }
 
 private:
     juce::String label;
@@ -84,8 +94,26 @@ private:
     bool dragging = false, enabledState = false;
 };
 
+// The circle of fifths: majors outside, relative minors inside. Shows the home
+// key, its closely related (sister) keys and the bridge key; click to explore.
+class CircleOfFifths : public juce::Component
+{
+public:
+    explicit CircleOfFifths (RootNoteMakerProcessor& p) : proc (p) {}
+    void paint (juce::Graphics&) override;
+    void mouseDown (const juce::MouseEvent&) override;
+    std::optional<rnm::Key> keyAt (juce::Point<float> p) const;
+    juce::Point<float> centreOf (const rnm::Key& k) const; // for tests
+    std::optional<rnm::Key> selected;
+    std::function<void()> onSelect;
+
+private:
+    RootNoteMakerProcessor& proc;
+};
+
 class RootNoteMakerEditor : public juce::AudioProcessorEditor,
                             public juce::DragAndDropContainer,
+                            public juce::FileDragAndDropTarget,
                             private juce::ChangeListener,
                             private juce::Timer
 {
@@ -94,15 +122,34 @@ public:
     ~RootNoteMakerEditor() override;
 
     void paint (juce::Graphics&) override;
+    void paintOverChildren (juce::Graphics&) override;
     void resized() override;
     bool keyPressed (const juce::KeyPress&) override;
 
-    NoteGrid& getGrid (Lane l) { return l == Lane::roots ? rootGrid : chordGrid; }
+    bool isInterestedInFileDrag (const juce::StringArray& files) override;
+    void fileDragEnter (const juce::StringArray&, int, int) override { fileOver = true; repaint(); }
+    void fileDragExit (const juce::StringArray&) override { fileOver = false; repaint(); }
+    void filesDropped (const juce::StringArray& files, int, int) override;
+
+    enum Tab
+    {
+        chordsTab,
+        harmonizerTab,
+        songTab,
+        circleTab
+    };
+    void showTab (int tab);
+    void showLane (Lane lane);
+    NoteGrid& getGrid (Lane l) { return l == Lane::roots ? rootGrid : topGrid; }
+    CircleOfFifths& getCircle() { return circle; }
+    juce::ListBox& getSectionList() { return sectionList; }
+    void showMessage (const juce::String& m);
 
 private:
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
     void timerCallback() override;
     void refreshAll();
+    void updateCircleInfo();
 
     struct ScaleListModel : juce::ListBoxModel
     {
@@ -121,6 +168,15 @@ private:
         juce::String getTooltipForRow (int row) override;
         RootNoteMakerProcessor& proc;
     };
+    struct SectionListModel : juce::ListBoxModel
+    {
+        explicit SectionListModel (RootNoteMakerProcessor& p) : proc (p) {}
+        int getNumRows() override;
+        void paintListBoxItem (int row, juce::Graphics&, int w, int h, bool selected) override;
+        void listBoxItemDoubleClicked (int row, const juce::MouseEvent&) override;
+        juce::String getTooltipForRow (int row) override;
+        RootNoteMakerProcessor& proc;
+    };
 
     RootNoteMakerProcessor& proc;
     juce::LookAndFeel_V4 lnf;
@@ -130,28 +186,63 @@ private:
     using SliderAttachment = juce::AudioProcessorValueTreeState::SliderAttachment;
     using ButtonAttachment = juce::AudioProcessorValueTreeState::ButtonAttachment;
 
-    juce::Label title, status, detected, scalesHeading, stylesHeading, chordsHeading, rootsHeading;
-    juce::Label keyLabel, scaleLabel, barsLabel, snapLabel, voicingLabel, volumeLabel, reverbLabel;
-    juce::ComboBox keyBox, scaleBox, barsBox, snapBox, voicingBox;
-    juce::ToggleButton bassToggle { "Root in bass" }, hearRootsToggle { "Hear roots" }, hearChordsToggle { "Hear chords" },
-        midiOutToggle { "MIDI out" };
-    juce::Slider volumeSlider, reverbSlider;
+    // Top bar and bottom bar
+    juce::Label title, status;
+    juce::Label barsLabel, snapLabel, volumeLabel, reverbLabel;
+    juce::ComboBox barsBox, snapBox;
     juce::TextButton captureButton { "Capture MIDI" }, playButton { "Play" }, undoButton { "Undo" }, redoButton { "Redo" };
-    juce::TextButton generateButton { "Generate chords" }, clearRootsButton { "Clear roots" }, clearChordsButton { "Clear chords" },
+    juce::TextButton generateButton { "Generate chords" }, clearRootsButton { "Clear roots" }, clearChordsButton { "Clear lane" },
         saveButton { "Save MIDI..." };
+    juce::ToggleButton hearRootsToggle { "Hear roots" }, hearChordsToggle { "Hear chords" }, midiOutToggle { "MIDI out" };
+    juce::Slider volumeSlider, reverbSlider;
     FileDragSource dragChords, dragRoots, dragBoth;
 
+    // Left panel tabs
+    std::array<juce::TextButton, 4> tabButtons;
+    int currentTab = chordsTab;
+
+    // Chords tab
+    juce::Label keyLabel, scaleLabel, detected, scalesHeading, stylesHeading, voicingLabel;
+    juce::ComboBox keyBox, scaleBox, voicingBox;
+    juce::ToggleButton bassToggle { "Root in bass" };
     ScaleListModel scaleModel { proc };
     StyleListModel styleModel { proc };
     juce::ListBox scaleList { "Scales", &scaleModel }, styleList { "Styles", &styleModel };
 
-    NoteGrid chordGrid, rootGrid;
+    // Harmonizer tab
+    juce::Label melodyHeading, counterHeading, harmonyHelp;
+    juce::ComboBox melodyStyleBox, counterStyleBox;
+    juce::TextButton melodyGenButton { "Generate" }, melodyNewButton { "New idea" }, counterGenButton { "Generate" },
+        counterNewButton { "New idea" };
+    juce::ToggleButton hearMelodyToggle { "Hear" }, hearCounterToggle { "Hear" };
+    FileDragSource dragMelody, dragCounter;
+
+    // Song parts tab
+    juce::Label songHeading, songSourceLabel, bridgeKeyLabel, songHelp;
+    juce::TextButton useGridButton { "Use grid as the verse" }, loadSectionButton { "Load into grid" }, importButton { "Load MIDI file..." };
+    SectionListModel sectionModel { proc };
+    juce::ListBox sectionList { "Song parts", &sectionModel };
+    FileDragSource dragSection;
+
+    // Circle tab
+    CircleOfFifths circle { proc };
+    juce::Label circleHeading, circleInfo;
+    juce::TextButton bridgeButton { "Use for the bridge" }, switchKeyButton { "Switch to this key" }, clearBridgeButton { "No bridge key" };
+
+    // Grids
+    std::array<juce::TextButton, 3> laneButtons;
+    NoteGrid topGrid, rootGrid;
+    juce::Label rootsHeading;
 
     std::unique_ptr<ComboAttachment> keyAtt, scaleAtt, barsAtt, snapAtt, voicingAtt;
-    std::unique_ptr<ButtonAttachment> bassAtt, hearRootsAtt, hearChordsAtt, midiOutAtt;
+    std::unique_ptr<ButtonAttachment> bassAtt, hearRootsAtt, hearChordsAtt, midiOutAtt, hearMelodyAtt, hearCounterAtt;
     std::unique_ptr<SliderAttachment> volumeAtt, reverbAtt;
     std::unique_ptr<juce::FileChooser> chooser;
-    double chordGridBeatsCache = -1.0, snapCache = -1.0;
+    double gridBeatsCache = -1.0, snapCache = -1.0;
+    bool fileOver = false;
+    int lastSectionRow = -2;
+    juce::String message;
+    juce::uint32 messageUntil = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (RootNoteMakerEditor)
 };

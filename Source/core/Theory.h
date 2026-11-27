@@ -17,11 +17,12 @@ struct Note
     double start = 0.0;
     double length = 1.0;
     int velocity = 100;
+    int style = -1; // roots only: chord style for this root, -1 = the pattern's style
 
     double end() const noexcept { return start + length; }
     bool operator== (const Note& o) const noexcept
     {
-        return pitch == o.pitch && velocity == o.velocity && std::abs (start - o.start) < 1e-9 && std::abs (length - o.length) < 1e-9;
+        return pitch == o.pitch && velocity == o.velocity && style == o.style && std::abs (start - o.start) < 1e-9 && std::abs (length - o.length) < 1e-9;
     }
 };
 

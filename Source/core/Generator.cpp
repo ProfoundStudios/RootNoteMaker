@@ -210,6 +210,8 @@ Chord styleChord (int style, const std::vector<Note>& roots, size_t i, const Key
                 return withIntervals (r, { 0, 4, 8 });             // augmented colour
             if (isDim (tri))
                 return withIntervals (r, { 0, 3, 6, 9 });
+            if (isDominant (sev))
+                return withIntervals (r, { 0, 4, 7, 10, 13 });     // dark dominant 7(b9)
             return sev;
         }
 
@@ -392,13 +394,15 @@ Progression generate (const std::vector<Note>& rootsIn, const Key& key, int styl
     std::vector<Note> roots = rootsIn;
     std::stable_sort (roots.begin(), roots.end(), [] (const Note& a, const Note& b) { return a.start < b.start; });
 
-    const Voicing type = opt.voicing == Voicing::styleDefault ? (Voicing) styleLibrary()[(size_t) p.style].defaultVoicing
-                                                                : opt.voicing;
+    const int numStyles = (int) styleLibrary().size();
     std::vector<int> prevClose;
     for (size_t i = 0; i < roots.size(); ++i)
     {
+        const int st = roots[i].style >= 0 && roots[i].style < numStyles ? roots[i].style : p.style;
+        const Voicing type = opt.voicing == Voicing::styleDefault ? (Voicing) styleLibrary()[(size_t) st].defaultVoicing : opt.voicing;
         ChordEvent ev;
-        ev.chord = styleChord (p.style, roots, i, key);
+        ev.style = st;
+        ev.chord = styleChord (st, roots, i, key);
         ev.start = roots[i].start;
         ev.length = roots[i].length;
         ev.rootPitch = roots[i].pitch;

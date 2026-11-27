@@ -40,6 +40,7 @@ struct ChordEvent
     Chord chord;
     double start = 0.0, length = 1.0;
     int rootPitch = 48; // the root note as entered
+    int style = 0;      // the style that made this chord (the root's own, or the pattern's)
     std::vector<int> pitches; // voiced notes (bass first if any)
 };
 
@@ -51,7 +52,8 @@ struct Progression
     std::string summary() const; // "Am7 - Dm7 - G7 - Cmaj7"
 };
 
-// Roots overlapping in time are fine; each one gets a chord.
+// Roots overlapping in time are fine; each one gets a chord. A root with its
+// own style (Note::style >= 0) uses it instead of `style`.
 Progression generate (const std::vector<Note>& roots, const Key& key, int style, const GenOptions& opt = {});
 
 // Every style at once (for the style browser).

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "core/Generator.h"
+#include "core/Harmonizer.h"
+#include "core/Song.h"
 #include "core/PatternPlayer.h"
 #include "core/PianoSynth.h"
 
@@ -12,6 +14,7 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <optional>
 
 namespace ParamIDs
 {
@@ -27,25 +30,32 @@ inline constexpr const char* hearChords = "hearChords";
 inline constexpr const char* volume = "volume";
 inline constexpr const char* reverb = "reverb";
 inline constexpr const char* midiOut = "midiOut";
+inline constexpr const char* hearMelody = "hearMelody";
+inline constexpr const char* hearCounter = "hearCounter";
 } // namespace ParamIDs
 
 enum class Lane
 {
     roots,
-    chords
+    chords,
+    melody,  // harmonizer: counter melody
+    counter  // harmonizer: counter chords
 };
 
 enum class ExportWhat
 {
     chords,
     roots,
-    both
+    both,
+    melody,
+    counter
 };
 
 struct ChordLabel
 {
     double start, length;
     juce::String name;
+    int rootStyle = -1; // the root's own style, -1 = follows the pattern's style
 };
 
 // What the audio thread plays. Immutable once published.
@@ -98,7 +108,7 @@ public:
     juce::AudioProcessorValueTreeState apvts;
 
     // ---- Model (message thread) ---------------------------------------------
-    const std::vector<rnm::Note>& getNotes (Lane lane) const { return lane == Lane::roots ? roots : chordNotes; }
+    const std::vector<rnm::Note>& getNotes (Lane lane) const;
     void setNotes (Lane lane, std::vector<rnm::Note> notes, bool undoable = true);
     void clearLane (Lane lane);
     void generate();                 // rebuild the chords from the roots (drops manual chord edits)
@@ -131,6 +141,41 @@ public:
     void auditionNoteOff (int pitch);
     void auditionChordAt (double beat); // plays the chord notes sounding at a beat, briefly
 
+    // ---- Per-chord styles --------------------------------------------------
+    // Gives the root that starts at `rootStart` its own style (-1: follow the
+    // pattern's style). Only that chord changes.
+    void setRootStyle (double rootStart, int style);
+    struct ChordOption
+    {
+        int style;
+        juce::String chordName;
+    };
+    std::vector<ChordOption> getChordOptions (double rootStart) const; // what every style gives at that root
+
+    // ---- Harmonizer ----------------------------------------------------------
+    void generateHarmony (Lane lane, bool newIdea); // lane: melody or counter
+    void setHarmonyStyle (Lane lane, int style);
+    int getHarmonyStyle (Lane lane) const noexcept { return lane == Lane::melody ? melodyStyle : counterStyle; }
+
+    // ---- Song parts ----------------------------------------------------------
+    const std::vector<rnm::SongSection>& getSections() const noexcept { return sections; }
+    void loadSection (int index);           // replaces the grid with that part (undoable)
+    void useGridAsSongSource();             // song parts are built from the current grid
+    juce::String getSongSourceSummary() const;
+    juce::File writeSectionMidiToTempFile (int index) const;
+    juce::MidiFile buildSectionMidiFile (int index) const;
+    rnm::Progression sectionProgression (int index) const;
+
+    // ---- MIDI import -----------------------------------------------------------
+    // Loads a MIDI file: the lowest note at each moment becomes a root; if it has
+    // chords (3+ notes at once) they are kept as the chord lane.
+    bool importMidiFile (const juce::File& f, juce::String& error);
+    bool importMidi (const juce::MidiFile& mf, juce::String& error);
+
+    // ---- Circle of fifths --------------------------------------------------------
+    void setBridgeKey (std::optional<rnm::Key> k);
+    std::optional<rnm::Key> getBridgeKey() const noexcept { return bridgeKey; }
+
     // ---- Capture roots from the host's MIDI -----------------------------------
     // While armed and playing, notes arriving from the host (FL Studio's piano
     // roll or a keyboard) are recorded into the roots lane, on the grid.
@@ -154,18 +199,33 @@ private:
     void pushUndo();
     int paramIndex (const char* id) const;
 
+    void refreshHarmony();
+    rnm::GenOptions genOptions() const;
+    std::vector<rnm::Note>& laneRef (Lane lane);
+
     // Model (message thread)
-    std::vector<rnm::Note> roots, chordNotes;
+    std::vector<rnm::Note> roots, chordNotes, melodyNotes, counterNotes;
     bool chordsEdited = false;
+    bool melodyAuto = false, counterAuto = false; // generated and not edited by hand: follows chord changes
+    int melodyStyle = 0, counterStyle = 0;
+    uint32_t melodySeed = 1, counterSeed = 1;
     std::vector<rnm::ScaleMatch> matches;
     std::vector<rnm::Progression> previews;
+    std::vector<rnm::SongSection> sections;
+    std::vector<rnm::Note> songSource;   // the progression song parts are built from (empty = the grid)
+    rnm::Key songSourceKey;
+    std::optional<rnm::Key> bridgeKey;
     struct Snapshot
     {
-        std::vector<rnm::Note> roots, chords;
-        bool edited;
+        std::vector<rnm::Note> roots, chords, melody, counter;
+        bool edited, melodyAuto, counterAuto;
+        int keyParam, scaleParam, barsParam;
     };
+    Snapshot snapshotModel() const;
+    void restoreModel (const Snapshot& s);
     std::vector<Snapshot> undoStack, redoStack;
     std::atomic<bool> regenerateOnUpdate { false };
+    bool restoring = false;
 
     // Audio
     juce::SpinLock snapLock;

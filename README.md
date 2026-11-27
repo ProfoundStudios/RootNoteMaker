@@ -27,6 +27,70 @@ built-in piano so you hear the result straight away.
    piano roll or playlist, then load any instrument or preset on it.
    **Save MIDI...** saves a .mid file instead.
 
+### Give one chord its own style
+
+Click a chord name above the chord grid. The menu lists what every style would
+play on that root (for example `F`, `Fadd9`, `Fmaj9(#11)`, `Faug`); pick one and
+only that chord changes. *Follow the pattern's style* puts it back. Chords with
+their own style are outlined. If you have edited the chords by hand, only that
+chord's notes are replaced.
+
+### Harmonizer (counter melodies and counter chords)
+
+The **Harmonizer** tab writes parts over your progression, in its key:
+
+* **Counter melody**: *Hook* (a repeated catchy motif), *Long tones* (a pad
+  line), *Arpeggio* (8ths) or *Call & response* (answers in the second half of
+  each bar). Chord tones land on strong beats, passing and neighbour scale tones
+  fill the weak ones, the line moves against the bass and resolves home at the
+  end.
+* **Counter chords**: *High pad* (upper-structure voicings above the chords),
+  *Offbeat stabs*, *Arpeggio* (16ths) or *3rds under the melody* (the classic
+  doubled harmony line).
+
+**New idea** gives another take. Both parts follow chord changes until you edit
+them by hand. See and edit them with the **Counter melody** / **Counter
+chords** buttons above the top grid; drag each out as its own MIDI clip.
+
+![Harmonizer](docs/harmonizer.png)
+
+### Song parts (intro, verse, pre-chorus, chorus, bridge, outro)
+
+The **Song parts** tab turns your progression into a set of song sections:
+
+| Part | How it is built |
+| --- | --- |
+| Verse | Your progression |
+| Chorus | Re-ordered to start on the tonic (or a classic I-V-vi-IV / VI-III-VII-i shape) |
+| Pre-chorus | ii-iii-IV-V (minor: iv-VI-VII-V with a major V), ending on the dominant |
+| Bridge | Borrowed bVI-bVII-IV-V for contrast, or a visit to a sister key that returns on the home V |
+| Intro | The first two chorus chords, held twice as long |
+| Outro | The chorus with a IV-I ending |
+
+Each part shows its chords in the current style. **Drag** a part straight into
+FL Studio, or **Load into grid** (double-click) to edit, harmonize and hear it;
+Undo goes back. Parts stay built from your original verse; *Use grid as the
+verse* starts again from the grid.
+
+**Re-using your MIDI**: drop a `.mid` file anywhere on the plugin (or *Load MIDI
+file...*). The lowest note at each moment becomes a root, and if the file has
+chords they are kept as the chord lane, so you can harmonize it or build song
+parts from it right away. *Capture MIDI* still records from FL Studio's piano
+roll.
+
+![Song parts](docs/song-parts.png)
+
+### Circle of fifths (sister keys)
+
+The **Circle of 5ths** tab shows your key, its closely related keys (bright:
+relative, IV and V and their relatives) and the parallel and two-step keys
+(dim). Click a key to hear it and see how many notes it shares with yours and
+which chords the two keys share (pivot chords for a smooth change). **Use for
+the bridge** makes the Bridge song part move there; **Switch to this key**
+changes the whole pattern's key.
+
+![Circle of fifths](docs/circle-of-fifths.png)
+
 When FL Studio plays, the pattern loops in sync with the song. With FL stopped,
 **Play** (or the space bar) previews it at the project tempo. Click a chord name
 to hear that chord; click the keyboard on the left to hear a note.
@@ -95,12 +159,15 @@ a Release with the Windows zip and the test results.
 ### Tests
 
 * `RootNoteMakerCoreTests`: scale library, chord naming, diatonic and borrowed
-  chords, every style, voice leading, scale detection, the looping sequencer,
-  and the piano at 44.1, 48 and 96 kHz.
+  chords, every style, per-chord styles, voice leading, scale detection, the
+  harmonizer, song parts, related keys, the looping sequencer, and the piano
+  at 44.1, 48 and 96 kHz.
 * `RootNoteMakerWorkflowTest`: runs the plugin in-process; clicks roots into the
   grid, checks detection and chords, switches style and scale, edits a chord
   note with the mouse, undo/redo, plays in sync with a host transport, captures
-  roots from MIDI, exports MIDI, and saves/reloads.
+  roots from MIDI, exports MIDI, and saves/reloads; then per-chord styles,
+  harmonizer parts, song parts and sister-key bridges, MIDI file import, and
+  the circle of fifths.
 * `RootNoteMakerHostTest`: loads the built `.vst3` like a DAW (scan as an
   instrument, parameters, editor, MIDI input, loading a project and playing it,
   save and reload).
