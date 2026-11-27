@@ -1,0 +1,137 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Publish a GitHub Release with this version tag (e.g. v0.1.0). Leave empty to just build."
+        required: false
+        default: ""
+
+jobs:
+  test-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev \
+            libxcomposite-dev libfreetype-dev libfontconfig1-dev libgl1-mesa-dev xvfb
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release -j4
+      - name: Theory, generator, sequencer and piano tests
+        run: |
+          echo "== Core tests (Linux) ==" | tee -a test-results.txt
+          ./build/RootNoteMakerCoreTests | tee -a test-results.txt
+      - name: Workflow test (enter roots, generate, edit, play in sync, capture, MIDI export, save/reload)
+        run: |
+          echo "== Workflow test (Linux) ==" | tee -a test-results.txt
+          xvfb-run -a ./build/RootNoteMakerWorkflowTest_artefacts/Release/RootNoteMakerWorkflowTest /tmp/state.bin /tmp/screenshot.png | tee -a test-results.txt
+      - name: VST3 host test
+        run: |
+          echo "== VST3 host test (Linux) ==" | tee -a test-results.txt
+          xvfb-run -a ./build/RootNoteMakerHostTest_artefacts/Release/RootNoteMakerHostTest build/RootNoteMaker_artefacts/Release/VST3/RootNoteMaker.vst3 /tmp/state.bin | tee -a test-results.txt
+          cp /tmp/screenshot.png screenshot.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-test-results
+          path: |
+            test-results.txt
+            screenshot.png
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: RootNoteMaker-Windows-VST3
+          - os: macos-latest
+            name: RootNoteMaker-macOS-VST3
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DRNM_HOST_TEST=OFF
+      - name: Build VST3 and Standalone
+        run: cmake --build build --config Release --target RootNoteMaker_VST3 RootNoteMaker_Standalone RootNoteMakerCoreTests -j4
+      - name: Core tests (Windows)
+        if: runner.os == 'Windows'
+        run: ./build/Release/RootNoteMakerCoreTests.exe | Tee-Object -FilePath build/RootNoteMaker_artefacts/Release/windows-core-tests.txt
+      - name: Check the plugin DLL is 64-bit and needs no Visual C++ runtime (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dll = "build/RootNoteMaker_artefacts/Release/VST3/RootNoteMaker.vst3/Contents/x86_64-win/RootNoteMaker.vst3"
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
+          $deps = & $dumpbin.FullName /dependents $dll
+          $deps
+          $head = & $dumpbin.FullName /headers $dll | Select-String "machine"
+          $head
+          if ($deps -match "VCRUNTIME|MSVCP") { throw "Plugin depends on the Visual C++ runtime" }
+          if (-not ($head -match "x64")) { throw "Plugin is not 64-bit" }
+      - name: Core tests (macOS)
+        if: runner.os == 'macOS'
+        run: ./build/RootNoteMakerCoreTests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            build/RootNoteMaker_artefacts/Release/VST3/
+            build/RootNoteMaker_artefacts/Release/Standalone/
+            build/RootNoteMaker_artefacts/Release/windows-core-tests.txt
+
+  # Run the workflow by hand with a version (Actions > Build > Run workflow) to
+  # publish the Windows and macOS builds as a GitHub Release.
+  release:
+    if: github.event_name == 'workflow_dispatch' && inputs.release != ''
+    needs: [test-linux, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Package (Windows)
+        run: |
+          mkdir -p pkg
+          cp -r artifacts/RootNoteMaker-Windows-VST3/VST3/RootNoteMaker.vst3 pkg/
+          cp artifacts/RootNoteMaker-Windows-VST3/Standalone/RootNoteMaker.exe pkg/ 2>/dev/null || true
+          printf '%s\r\n' \
+            'RootNoteMaker for FL Studio (Windows, 64-bit VST3)' \
+            '' \
+            '1. Close FL Studio.' \
+            '2. Copy the whole "RootNoteMaker.vst3" folder into C:\Program Files\Common Files\VST3' \
+            '   so you end up with C:\Program Files\Common Files\VST3\RootNoteMaker.vst3\Contents\...' \
+            '3. Open FL Studio > Options > Manage plugins > Find plugins (tick "Verify plugins").' \
+            '4. RootNoteMaker appears under Generators (instruments). Add it to the Channel rack' \
+            '   (click + in the Channel rack > RootNoteMaker), then open it.' \
+            '' \
+            'RootNoteMaker.exe is a standalone version you can run without FL Studio.' > pkg/INSTALL.txt
+          (cd pkg && zip -qr "$GITHUB_WORKSPACE/RootNoteMaker-Windows.zip" .)
+          unzip -l RootNoteMaker-Windows.zip
+      - name: Collect test results
+        run: |
+          {
+            cat artifacts/linux-test-results/test-results.txt
+            echo
+            echo "== Core tests (Windows) =="
+            cat artifacts/RootNoteMaker-Windows-VST3/windows-core-tests.txt 2>/dev/null || echo "(not found)"
+          } > test-results.txt
+          cp artifacts/linux-test-results/screenshot.png RootNoteMaker-screenshot.png 2>/dev/null || find artifacts -name screenshot.png -exec cp {} RootNoteMaker-screenshot.png \;
+          tail -3 test-results.txt
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.release }}
+        run: |
+          gh release create "$VERSION" --target "$GITHUB_SHA" RootNoteMaker-Windows.zip test-results.txt RootNoteMaker-screenshot.png \
+            --repo "$GITHUB_REPOSITORY" --title "RootNoteMaker $VERSION" \
+            --notes "Windows 64-bit VST3 instrument for FL Studio. Unzip, copy the RootNoteMaker.vst3 folder into C:\Program Files\Common Files\VST3, then in FL Studio open Options > Manage plugins > Find plugins and add RootNoteMaker to the Channel rack. See INSTALL.txt in the zip. test-results.txt has the full test output from this build."
