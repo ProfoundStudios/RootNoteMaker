@@ -30,6 +30,19 @@ public:
     void mouseUp (const juce::MouseEvent&) override;
     void mouseDoubleClick (const juce::MouseEvent&) override;
     void mouseExit (const juce::MouseEvent&) override;
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+    void resized() override { clampScroll(); }
+
+    // Zoom: 0 fits every row; higher levels make the rows (keys) taller and the grid scrolls.
+    static constexpr int maxZoom = 8;
+    void setZoom (int level);
+    void zoomBy (int delta) { setZoom (zoom + delta); }
+    int getZoom() const noexcept { return zoom; }
+    float getTopPitch() const noexcept { return topPitch; }
+    void setTopPitch (float p) { topPitch = p; clampScroll(); repaint(); }
+    void centreOn (float pitch);
+    float rowHeight() const;
+    std::function<void()> onViewChanged;
 
     static constexpr int keyboardWidth = 42;
     int labelHeight() const noexcept { return showNames ? 24 : 0; }
@@ -57,6 +70,10 @@ private:
     void auditionStart (int pitch);
     void auditionStop();
     void showChordMenu (const ChordLabel& label);
+    void clampScroll();
+    float visibleRows() const;
+    int zoom = 0;
+    float topPitch = -1.0f; // pitch of the top row (fractional while scrolling)
 
     RootNoteMakerProcessor& proc;
     Lane lane;
@@ -144,6 +161,8 @@ public:
     CircleOfFifths& getCircle() { return circle; }
     juce::ListBox& getSectionList() { return sectionList; }
     void showMessage (const juce::String& m);
+    void setUiScale (float s) { applyScale (s); }
+    float getUiScale() const noexcept { return uiScale; }
 
 private:
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
@@ -181,6 +200,26 @@ private:
     RootNoteMakerProcessor& proc;
     juce::LookAndFeel_V4 lnf;
     juce::TooltipWindow tooltips { this, 600 };
+
+    // Everything lives in `content`, laid out at the unscaled size and scaled
+    // by the overall plugin size setting.
+    struct Content : juce::Component
+    {
+        std::function<void (juce::Graphics&)> paintFn;
+        void paint (juce::Graphics& g) override
+        {
+            if (paintFn)
+                paintFn (g);
+        }
+    };
+    Content content;
+    float uiScale = 1.0f;
+    bool applyingScale = false;
+    void applyScale (float newScale);
+    juce::ComboBox sizeBox;
+    juce::Label sizeLabel;
+    juce::TextButton topZoomOut { "-" }, topZoomIn { "+" }, rootZoomOut { "-" }, rootZoomIn { "+" };
+    juce::Label topZoomLabel, rootZoomLabel;
 
     using ComboAttachment = juce::AudioProcessorValueTreeState::ComboBoxAttachment;
     using SliderAttachment = juce::AudioProcessorValueTreeState::SliderAttachment;

@@ -26,6 +26,7 @@ void NoteGrid::setLane (Lane l, int lo, int hi)
     lane = l;
     lowPitch = lo;
     highPitch = hi;
+    topPitch = -1.0f;
     drag = Drag::none;
     dragIndices.clear();
     hoverIndex = -1;
@@ -54,6 +55,7 @@ void NoteGrid::refresh()
     ghost = (lane == Lane::melody || lane == Lane::counter) ? proc.getNotes (Lane::chords) : std::vector<rnm::Note>();
     if (showNames)
         labels = proc.getChordLabels();
+    clampScroll();
     repaint();
 }
 
@@ -77,11 +79,87 @@ float NoteGrid::xForBeat (double beat) const
     return (float) g.getX() + (float) (beat / patternBeats) * (float) g.getWidth();
 }
 
+float NoteGrid::rowHeight() const
+{
+    static const float levels[] { 0.0f, 9.0f, 11.0f, 13.0f, 16.0f, 19.0f, 23.0f, 28.0f, 34.0f };
+    const auto g = gridArea();
+    const float fit = juce::jmax (1.0f, (float) g.getHeight() / (float) (highPitch - lowPitch + 1));
+    return zoom <= 0 ? fit : juce::jmax (fit, levels[juce::jlimit (0, maxZoom, zoom)]);
+}
+
+float NoteGrid::visibleRows() const
+{
+    return (float) gridArea().getHeight() / rowHeight();
+}
+
+void NoteGrid::clampScroll()
+{
+    if (gridArea().getHeight() <= 0)
+        return; // not laid out yet
+    const float rows = visibleRows();
+    const float minTop = (float) lowPitch + rows - 1.0f;
+    if (topPitch < 0.0f)
+    {
+        // Start centred on the notes, or the middle of the range.
+        float lo = 1e9f, hi = -1e9f;
+        for (const auto& n : notes)
+        {
+            lo = juce::jmin (lo, (float) n.pitch);
+            hi = juce::jmax (hi, (float) n.pitch);
+        }
+        const float c = lo <= hi ? (lo + hi) * 0.5f : (lowPitch + highPitch) * 0.5f;
+        topPitch = c + rows * 0.5f;
+    }
+    topPitch = juce::jlimit (juce::jmin (minTop, (float) highPitch), (float) highPitch, topPitch);
+}
+
+void NoteGrid::centreOn (float pitch)
+{
+    topPitch = pitch + visibleRows() * 0.5f;
+    clampScroll();
+    repaint();
+}
+
+void NoteGrid::setZoom (int level)
+{
+    level = juce::jlimit (0, maxZoom, level);
+    if (level == zoom)
+        return;
+    if (topPitch < 0.0f || gridArea().getHeight() <= 0)
+    {
+        zoom = level; // not laid out yet: resized() centres it
+    }
+    else
+    {
+        const float centre = topPitch - visibleRows() * 0.5f;
+        zoom = level;
+        topPitch = centre + visibleRows() * 0.5f;
+        clampScroll();
+    }
+    repaint();
+    if (onViewChanged)
+        onViewChanged();
+}
+
+void NoteGrid::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
+{
+    if (e.mods.isCommandDown() || e.mods.isCtrlDown())
+    {
+        zoomBy (w.deltaY > 0 ? 1 : -1);
+        return;
+    }
+    topPitch += w.deltaY * 12.0f;
+    clampScroll();
+    repaint();
+    if (onViewChanged)
+        onViewChanged();
+}
+
 float NoteGrid::yForPitch (int pitch) const
 {
     const auto g = gridArea();
-    const float rowH = (float) g.getHeight() / (float) (highPitch - lowPitch + 1);
-    return (float) g.getY() + (float) (highPitch - pitch) * rowH;
+    const float top = topPitch < 0.0f ? (float) highPitch : topPitch;
+    return (float) g.getY() + (top - (float) pitch) * rowHeight();
 }
 
 double NoteGrid::beatAtX (float x) const
@@ -93,14 +171,13 @@ double NoteGrid::beatAtX (float x) const
 int NoteGrid::pitchAtY (float y) const
 {
     const auto g = gridArea();
-    const float rowH = (float) g.getHeight() / (float) (highPitch - lowPitch + 1);
-    return juce::jlimit (lowPitch, highPitch, highPitch - (int) std::floor ((y - (float) g.getY()) / rowH));
+    const float top = topPitch < 0.0f ? (float) highPitch : topPitch;
+    return juce::jlimit (lowPitch, highPitch, (int) std::ceil (top - (y - (float) g.getY()) / rowHeight() - 1e-4f));
 }
 
 juce::Rectangle<float> NoteGrid::noteBounds (const rnm::Note& n) const
 {
-    const auto g = gridArea();
-    const float rowH = (float) g.getHeight() / (float) (highPitch - lowPitch + 1);
+    const float rowH = rowHeight();
     const float x0 = xForBeat (n.start), x1 = xForBeat (std::min (n.end(), patternBeats));
     return { x0 + 0.5f, yForPitch (n.pitch) + 0.5f, std::max (3.0f, x1 - x0 - 1.0f), std::max (2.0f, rowH - 1.0f) };
 }
@@ -126,8 +203,10 @@ int NoteGrid::hitNote (juce::Point<float> p, bool& onRightEdge) const
 void NoteGrid::paint (juce::Graphics& g)
 {
     const auto area = gridArea();
-    const float rowH = (float) area.getHeight() / (float) (highPitch - lowPitch + 1);
+    const float rowH = rowHeight();
     const auto colour = laneColour (lane);
+    g.saveState();
+    g.reduceClipRegion (juce::Rectangle<int> (0, area.getY(), getWidth(), area.getHeight()));
 
     g.setColour (gridBg);
     g.fillRect (area);
@@ -143,9 +222,16 @@ void NoteGrid::paint (juce::Graphics& g)
         }
         g.setColour (isBlackKey (p) ? juce::Colour (0xff2a2d34) : juce::Colour (0xffd9dce3));
         g.fillRect (0.0f, y, (float) keyboardWidth - 1.0f, rowH - (isBlackKey (p) ? 0.0f : 0.6f));
+        if (rowH >= 13.0f && rnm::pitchClass (p) != 0)
+        {
+            g.setColour (isBlackKey (p) ? juce::Colour (0xff9aa3b5) : juce::Colour (0xff6b7282));
+            g.setFont (juce::FontOptions (juce::jmin (11.0f, rowH - 3.0f)));
+            g.drawText (rnm::midiNoteName (p), juce::Rectangle<float> (2.0f, y, keyboardWidth - 6.0f, rowH), juce::Justification::centredRight);
+        }
         if (rnm::pitchClass (p) == 0)
         {
             g.setColour (juce::Colour (0xff4b5262));
+            g.setFont (juce::FontOptions (juce::jlimit (10.0f, 12.0f, rowH - 2.0f), juce::Font::bold));
             g.drawText (rnm::midiNoteName (p), juce::Rectangle<float> (2.0f, y, keyboardWidth - 6.0f, rowH), juce::Justification::centredRight);
             g.setColour (lineBeat);
             g.drawHorizontalLine ((int) (y + rowH), (float) area.getX(), (float) area.getRight());
@@ -187,6 +273,8 @@ void NoteGrid::paint (juce::Graphics& g)
             g.fillRoundedRectangle (noteBounds (n), 2.0f);
         }
 
+    g.restoreState();
+
     // Chord names strip (click a name for that chord's style menu)
     if (showNames)
     {
@@ -215,6 +303,8 @@ void NoteGrid::paint (juce::Graphics& g)
     }
 
     // Notes
+    g.saveState();
+    g.reduceClipRegion (area);
     g.setFont (juce::FontOptions (juce::jlimit (8.0f, 12.0f, rowH - 1.0f)));
     for (size_t i = 0; i < notes.size(); ++i)
     {
@@ -241,6 +331,17 @@ void NoteGrid::paint (juce::Graphics& g)
         const float x = xForBeat (playhead);
         g.fillRect (x - 0.5f, (float) area.getY(), 1.5f, (float) area.getHeight());
     }
+
+    // Scroll position when zoomed in
+    if (visibleRows() < (float) (highPitch - lowPitch + 1) - 0.01f)
+    {
+        const float total = (float) (highPitch - lowPitch + 1);
+        const float frac0 = ((float) highPitch - topPitch) / total, frac1 = frac0 + visibleRows() / total;
+        g.setColour (juce::Colours::white.withAlpha (0.25f));
+        g.fillRoundedRectangle ((float) area.getRight() - 5.0f, (float) area.getY() + frac0 * (float) area.getHeight(), 3.0f,
+                                (frac1 - frac0) * (float) area.getHeight(), 1.5f);
+    }
+    g.restoreState();
 
     if (overlay.isNotEmpty())
     {
@@ -777,7 +878,7 @@ RootNoteMakerEditor::RootNoteMakerEditor (RootNoteMakerProcessor& p)
         l.setText (text, juce::dontSendNotification);
         l.setFont (juce::FontOptions (size, bold ? juce::Font::bold : juce::Font::plain));
         l.setColour (juce::Label::textColourId, bold ? juce::Colours::white : textDim);
-        addAndMakeVisible (l);
+        content.addAndMakeVisible (l);
     };
     setupLabel (title, "RootNoteMaker", 20.0f, true);
     setupLabel (status, "");
@@ -844,7 +945,7 @@ RootNoteMakerEditor::RootNoteMakerEditor (RootNoteMakerProcessor& p)
     for (const auto& v : rnm::counterChordStyleNames())
         counterStyleBox.addItem (v, counterStyleBox.getNumItems() + 1);
     for (auto* c : { &keyBox, &scaleBox, &barsBox, &snapBox, &voicingBox, &melodyStyleBox, &counterStyleBox })
-        addAndMakeVisible (c);
+        content.addAndMakeVisible (c);
     melodyStyleBox.setSelectedItemIndex (proc.getHarmonyStyle (Lane::melody), juce::dontSendNotification);
     counterStyleBox.setSelectedItemIndex (proc.getHarmonyStyle (Lane::counter), juce::dontSendNotification);
     melodyStyleBox.onChange = [this] {
@@ -865,7 +966,7 @@ RootNoteMakerEditor::RootNoteMakerEditor (RootNoteMakerProcessor& p)
     voicingAtt = std::make_unique<ComboAttachment> (proc.apvts, ParamIDs::voicing, voicingBox);
 
     for (auto* t : { &bassToggle, &hearRootsToggle, &hearChordsToggle, &midiOutToggle, &hearMelodyToggle, &hearCounterToggle })
-        addAndMakeVisible (t);
+        content.addAndMakeVisible (t);
     bassAtt = std::make_unique<ButtonAttachment> (proc.apvts, ParamIDs::bass, bassToggle);
     hearRootsAtt = std::make_unique<ButtonAttachment> (proc.apvts, ParamIDs::hearRoots, hearRootsToggle);
     hearChordsAtt = std::make_unique<ButtonAttachment> (proc.apvts, ParamIDs::hearChords, hearChordsToggle);
@@ -877,7 +978,7 @@ RootNoteMakerEditor::RootNoteMakerEditor (RootNoteMakerProcessor& p)
     {
         s->setSliderStyle (juce::Slider::LinearHorizontal);
         s->setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
-        addAndMakeVisible (s);
+        content.addAndMakeVisible (s);
     }
     volumeAtt = std::make_unique<SliderAttachment> (proc.apvts, ParamIDs::volume, volumeSlider);
     reverbAtt = std::make_unique<SliderAttachment> (proc.apvts, ParamIDs::reverb, reverbSlider);
@@ -885,7 +986,7 @@ RootNoteMakerEditor::RootNoteMakerEditor (RootNoteMakerProcessor& p)
     for (auto* b : { &captureButton, &playButton, &undoButton, &redoButton, &generateButton, &clearRootsButton, &clearChordsButton,
                      &saveButton, &melodyGenButton, &melodyNewButton, &counterGenButton, &counterNewButton, &useGridButton,
                      &loadSectionButton, &importButton, &bridgeButton, &switchKeyButton, &clearBridgeButton })
-        addAndMakeVisible (b);
+        content.addAndMakeVisible (b);
     generateButton.setColour (juce::TextButton::buttonColourId, accent.withAlpha (0.7f));
     for (auto* b : { &melodyGenButton, &counterGenButton, &loadSectionButton })
         b->setColour (juce::TextButton::buttonColourId, accent.withAlpha (0.7f));
@@ -960,7 +1061,7 @@ RootNoteMakerEditor::RootNoteMakerEditor (RootNoteMakerProcessor& p)
     };
     clearBridgeButton.onClick = [this] { proc.setBridgeKey ({}); };
     circle.onSelect = [this] { updateCircleInfo(); };
-    addAndMakeVisible (circle);
+    content.addAndMakeVisible (circle);
 
     // Tabs
     const char* tabNames[] { "Chords", "Harmonizer", "Song parts", "Circle of 5ths" };
@@ -969,14 +1070,14 @@ RootNoteMakerEditor::RootNoteMakerEditor (RootNoteMakerProcessor& p)
         tabButtons[(size_t) i].setButtonText (tabNames[i]);
         tabButtons[(size_t) i].setClickingTogglesState (false);
         tabButtons[(size_t) i].onClick = [this, i] { showTab (i); };
-        addAndMakeVisible (tabButtons[(size_t) i]);
+        content.addAndMakeVisible (tabButtons[(size_t) i]);
     }
     const char* laneNames[] { "Chords", "Counter melody", "Counter chords" };
     for (int i = 0; i < 3; ++i)
     {
         laneButtons[(size_t) i].setButtonText (laneNames[i]);
         laneButtons[(size_t) i].onClick = [this, i] { showLane (i == 0 ? Lane::chords : i == 1 ? Lane::melody : Lane::counter); };
-        addAndMakeVisible (laneButtons[(size_t) i]);
+        content.addAndMakeVisible (laneButtons[(size_t) i]);
     }
 
     playButton.setTooltip ("Play the pattern on its own when the host is stopped. When FL Studio plays, the pattern follows its tempo and position.");
@@ -993,7 +1094,7 @@ RootNoteMakerEditor::RootNoteMakerEditor (RootNoteMakerProcessor& p)
     bridgeButton.setTooltip ("The Bridge song part moves to this key and comes back home on the V chord.");
 
     for (auto* d : { &dragChords, &dragRoots, &dragBoth, &dragMelody, &dragCounter, &dragSection })
-        addAndMakeVisible (d);
+        content.addAndMakeVisible (d);
 
     scaleList.setRowHeight (22);
     styleList.setRowHeight (38);
@@ -1003,17 +1104,70 @@ RootNoteMakerEditor::RootNoteMakerEditor (RootNoteMakerProcessor& p)
         l->setColour (juce::ListBox::backgroundColourId, panel);
         l->setColour (juce::ListBox::outlineColourId, lineBeat);
         l->setOutlineThickness (1);
-        addAndMakeVisible (l);
+        content.addAndMakeVisible (l);
     }
     sectionList.selectRow (0);
-    addAndMakeVisible (topGrid);
-    addAndMakeVisible (rootGrid);
+    content.addAndMakeVisible (topGrid);
+    content.addAndMakeVisible (rootGrid);
+
+    // Overall size and zoom
+    sizeLabel.setText ("Size", juce::dontSendNotification);
+    sizeLabel.setColour (juce::Label::textColourId, textDim);
+    content.addAndMakeVisible (sizeLabel);
+    for (int pct : { 75, 90, 100, 110, 125, 150, 175, 200 })
+        sizeBox.addItem (juce::String (pct) + "%", pct);
+    sizeBox.onChange = [this] { applyScale ((float) sizeBox.getSelectedId() / 100.0f); };
+    sizeBox.setTooltip ("Overall plugin size. Remembered when you close and reopen the plugin, and saved with the project.");
+    content.addAndMakeVisible (sizeBox);
+    for (auto* zl : { &topZoomLabel, &rootZoomLabel })
+    {
+        zl->setText ("Zoom", juce::dontSendNotification);
+        zl->setColour (juce::Label::textColourId, textDim);
+        zl->setJustificationType (juce::Justification::centredRight);
+        content.addAndMakeVisible (zl);
+    }
+    topZoomIn.onClick = [this] { topGrid.zoomBy (1); };
+    topZoomOut.onClick = [this] { topGrid.zoomBy (-1); };
+    rootZoomIn.onClick = [this] { rootGrid.zoomBy (1); };
+    rootZoomOut.onClick = [this] { rootGrid.zoomBy (-1); };
+    for (auto* b : { &topZoomIn, &topZoomOut, &rootZoomIn, &rootZoomOut })
+    {
+        b->setTooltip ("Zoom the piano roll in or out (taller keys). Ctrl + mouse wheel zooms, the mouse wheel scrolls.");
+        content.addAndMakeVisible (b);
+    }
+    auto saveView = [this] {
+        proc.ui.zoom[0] = topGrid.getZoom();
+        proc.ui.zoom[1] = rootGrid.getZoom();
+        proc.ui.topPitch[1] = rootGrid.getTopPitch();
+        topZoomOut.setEnabled (topGrid.getZoom() > 0);
+        topZoomIn.setEnabled (topGrid.getZoom() < NoteGrid::maxZoom);
+        rootZoomOut.setEnabled (rootGrid.getZoom() > 0);
+        rootZoomIn.setEnabled (rootGrid.getZoom() < NoteGrid::maxZoom);
+    };
+    topGrid.onViewChanged = saveView;
+    rootGrid.onViewChanged = saveView;
+
+    content.paintFn = [this] (juce::Graphics& g) {
+        g.fillAll (bg);
+        g.setColour (panel);
+        g.fillRect (0, 0, content.getWidth(), 48);
+        g.fillRect (0, content.getHeight() - 60, content.getWidth(), 60);
+    };
+    addAndMakeVisible (content);
 
     setWantsKeyboardFocus (true);
     proc.addChangeListener (this);
     setResizable (true, true);
-    setResizeLimits (1040, 680, 2400, 1600);
-    setSize (1240, 780);
+    const auto saved = proc.ui; // setResizeLimits() below triggers resized(), which overwrites proc.ui
+    uiScale = juce::jlimit (0.5f, 2.5f, saved.scale);
+    sizeBox.setSelectedId (juce::roundToInt (uiScale * 100.0f), juce::dontSendNotification);
+    setResizeLimits ((int) (1040 * uiScale), (int) (680 * uiScale), (int) (2400 * uiScale), (int) (1600 * uiScale));
+    setSize (juce::roundToInt ((float) juce::jmax (1040, saved.width) * uiScale), juce::roundToInt ((float) juce::jmax (680, saved.height) * uiScale));
+    topGrid.setZoom (saved.zoom[0]);
+    rootGrid.setZoom (saved.zoom[1]);
+    if (saved.topPitch[1] >= 0.0f)
+        rootGrid.setTopPitch (saved.topPitch[1]);
+    saveView();
     showTab (chordsTab);
     showLane (Lane::chords);
     refreshAll();
@@ -1081,9 +1235,22 @@ void RootNoteMakerEditor::showMessage (const juce::String& m)
 void RootNoteMakerEditor::paint (juce::Graphics& g)
 {
     g.fillAll (bg);
-    g.setColour (panel);
-    g.fillRect (0, 0, getWidth(), 48);
-    g.fillRect (0, getHeight() - 60, getWidth(), 60);
+}
+
+void RootNoteMakerEditor::applyScale (float newScale)
+{
+    newScale = juce::jlimit (0.5f, 2.5f, newScale);
+    if (std::abs (newScale - uiScale) < 1e-4f)
+        return;
+    const int baseW = juce::roundToInt ((float) getWidth() / uiScale), baseH = juce::roundToInt ((float) getHeight() / uiScale);
+    uiScale = newScale;
+    proc.ui.scale = newScale;
+    sizeBox.setSelectedId (juce::roundToInt (newScale * 100.0f), juce::dontSendNotification);
+    applyingScale = true;
+    setResizeLimits ((int) (1040 * uiScale), (int) (680 * uiScale), (int) (2400 * uiScale), (int) (1600 * uiScale));
+    setSize (juce::roundToInt ((float) baseW * uiScale), juce::roundToInt ((float) baseH * uiScale));
+    applyingScale = false;
+    resized();
 }
 
 void RootNoteMakerEditor::paintOverChildren (juce::Graphics& g)
@@ -1100,7 +1267,15 @@ void RootNoteMakerEditor::paintOverChildren (juce::Graphics& g)
 
 void RootNoteMakerEditor::resized()
 {
-    auto r = getLocalBounds();
+    // Lay out at the unscaled size, then scale the whole thing.
+    const int baseW = juce::jmax (1040, juce::roundToInt ((float) getWidth() / uiScale));
+    const int baseH = juce::jmax (680, juce::roundToInt ((float) getHeight() / uiScale));
+    content.setTransform (juce::AffineTransform::scale (uiScale));
+    content.setBounds (0, 0, baseW, baseH);
+    proc.ui.width = baseW;
+    proc.ui.height = baseH;
+
+    auto r = content.getLocalBounds();
     auto top = r.removeFromTop (48).reduced (12, 9);
     title.setBounds (top.removeFromLeft (160));
     barsLabel.setBounds (top.removeFromLeft (36));
@@ -1116,6 +1291,9 @@ void RootNoteMakerEditor::resized()
     undoButton.setBounds (top.removeFromLeft (56));
     top.removeFromLeft (6);
     redoButton.setBounds (top.removeFromLeft (56));
+    sizeBox.setBounds (top.removeFromRight (84));
+    sizeLabel.setBounds (top.removeFromRight (36));
+    top.removeFromRight (10);
     status.setBounds (top);
 
     auto bottom = r.removeFromBottom (60).reduced (12, 12);
@@ -1241,6 +1419,10 @@ void RootNoteMakerEditor::resized()
 
     // Grids
     auto laneRow = r.removeFromTop (24);
+    topZoomIn.setBounds (laneRow.removeFromRight (28));
+    laneRow.removeFromRight (3);
+    topZoomOut.setBounds (laneRow.removeFromRight (28));
+    topZoomLabel.setBounds (laneRow.removeFromRight (48));
     for (int i = 0; i < 3; ++i)
     {
         laneButtons[(size_t) i].setBounds (laneRow.removeFromLeft (i == 0 ? 90 : 130));
@@ -1249,8 +1431,13 @@ void RootNoteMakerEditor::resized()
     r.removeFromTop (6);
     auto topArea = r.removeFromTop ((int) (r.getHeight() * 0.62f));
     topGrid.setBounds (topArea);
-    r.removeFromTop (18);
-    rootsHeading.setBounds (r.getX(), r.getY() - 16, 120, 14);
+    auto rootRow = r.removeFromTop (24).withTrimmedTop (4);
+    rootZoomIn.setBounds (rootRow.removeFromRight (28));
+    rootRow.removeFromRight (3);
+    rootZoomOut.setBounds (rootRow.removeFromRight (28));
+    rootZoomLabel.setBounds (rootRow.removeFromRight (48));
+    rootsHeading.setBounds (rootRow.removeFromLeft (120));
+    r.removeFromTop (2);
     rootGrid.setBounds (r);
 }
 

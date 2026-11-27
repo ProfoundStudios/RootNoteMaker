@@ -176,6 +176,16 @@ public:
     void setBridgeKey (std::optional<rnm::Key> k);
     std::optional<rnm::Key> getBridgeKey() const noexcept { return bridgeKey; }
 
+    // ---- Editor settings (kept while the plugin is loaded, and in the project) --
+    struct UiState
+    {
+        int width = 1240, height = 780; // unscaled
+        float scale = 1.0f;             // overall plugin size
+        int zoom[2] { 0, 0 };           // piano-roll zoom: [0] top grid, [1] roots grid; 0 = fit
+        float topPitch[2] { -1.0f, -1.0f }; // scroll position (top visible pitch), -1 = default
+    };
+    UiState ui;
+
     // ---- Capture roots from the host's MIDI -----------------------------------
     // While armed and playing, notes arriving from the host (FL Studio's piano
     // roll or a keyboard) are recorded into the roots lane, on the grid.

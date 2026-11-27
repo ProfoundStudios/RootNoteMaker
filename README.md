@@ -98,6 +98,18 @@ to hear that chord; click the keyboard on the left to hear a note.
 **MIDI out** also sends the pattern out of the plugin, so another channel can
 play it live (route it in FL Studio's MIDI settings for the plugin).
 
+### Plugin size and piano-roll zoom
+
+- **Size** (top right) scales the whole plugin from 75% to 200%. You can also
+  drag the bottom-right corner to make the window bigger.
+- Each piano roll has its own **Zoom - / +** buttons. Zooming in makes the keys
+  taller so notes are easier to hit. **Ctrl + mouse wheel** zooms the grid under
+  the mouse, and the plain mouse wheel scrolls up and down.
+- The size, scale, zoom and scroll position are remembered when you close and
+  reopen the plugin window, and saved with your FL Studio project.
+
+![Zoomed piano rolls](docs/zoom.png)
+
 ### Chord styles (simple to complex)
 
 | Style | What you get |

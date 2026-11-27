@@ -431,13 +431,57 @@ int main (int argc, char** argv)
         check (q2.getNotes (Lane::roots) == q.getNotes (Lane::roots) && q2.getNotes (Lane::roots)[1].style == 9, "per-chord styles restored");
     }
 
+    {
+        std::printf ("Size and zoom\n");
+        editor->setSize (1200, 760);
+        const float fitRow = roots.rowHeight();
+        roots.setZoom (6);
+        check (roots.getZoom() == 6 && roots.rowHeight() > fitRow * 1.5f, "zooming in makes the root keys taller");
+        const int visiblePitch = roots.pitchAtY ((float) roots.gridArea().getCentreY());
+        check (roots.pitchAtY (roots.yForPitch (visiblePitch) + 1.0f) == visiblePitch, "zoomed geometry round-trips");
+        const float before = roots.getTopPitch();
+        juce::MouseWheelDetails w {};
+        w.deltaY = -0.5f;
+        roots.mouseWheelMove (mouseAt (roots, roots.gridArea().getCentre().toFloat(), {}), w);
+        check (roots.getTopPitch() < before, "mouse wheel scrolls the zoomed grid down");
+        w.deltaY = 0.5f;
+        chords.mouseWheelMove (mouseAt (chords, chords.gridArea().getCentre().toFloat(), juce::ModifierKeys::ctrlModifier), w);
+        check (chords.getZoom() == 1, "Ctrl + wheel zooms the chord grid");
+        const float rootTop = roots.getTopPitch();
+
+        editor->setUiScale (1.5f);
+        check (editor->getWidth() == 1800 && editor->getHeight() == 1140, "150% size scales the whole editor");
+        check (proc.ui.width == 1200 && proc.ui.height == 760 && std::abs (proc.ui.scale - 1.5f) < 1e-4f, "processor remembers size and scale");
+
+        // Close and reopen the editor, as FL Studio does.
+        editor.reset();
+        editor.reset (dynamic_cast<RootNoteMakerEditor*> (proc.createEditor()));
+        check (editor->getWidth() == 1800 && editor->getHeight() == 1140 && std::abs (editor->getUiScale() - 1.5f) < 1e-4f, "reopened editor keeps its size and scale");
+        auto& roots2 = editor->getGrid (Lane::roots);
+        check (roots2.getZoom() == 6 && std::abs (roots2.getTopPitch() - rootTop) < 0.01f, "reopened editor keeps the root grid zoom and scroll");
+        check (editor->getGrid (Lane::chords).getZoom() == 1, "reopened editor keeps the chord grid zoom");
+
+        // Saved with the project too.
+        juce::MemoryBlock st;
+        proc.getStateInformation (st);
+        RootNoteMakerProcessor q3;
+        q3.setStateInformation (st.getData(), (int) st.getSize());
+        check (q3.ui.width == 1200 && q3.ui.height == 760 && std::abs (q3.ui.scale - 1.5f) < 1e-4f && q3.ui.zoom[0] == 1 && q3.ui.zoom[1] == 6,
+               "size and zoom are saved with the project");
+
+        editor->setUiScale (1.0f);
+        editor->getGrid (Lane::roots).setZoom (0);
+        editor->getGrid (Lane::chords).setZoom (0);
+        check (editor->getWidth() == 1200 && editor->getHeight() == 760, "back to 100%");
+    }
+
     if (argc > 2)
     {
         setChoice (proc, ParamIDs::style, "Neo-soul");
         editor->setSize (1200, 760);
         juce::MessageManager::getInstance()->runDispatchLoopUntil (100);
-        roots.setPlayhead (5.0);
-        chords.setPlayhead (5.0);
+        editor->getGrid (Lane::roots).setPlayhead (5.0);
+        editor->getGrid (Lane::chords).setPlayhead (5.0);
         auto shoot = [&editor] (const juce::File& png) {
             juce::MessageManager::getInstance()->runDispatchLoopUntil (60);
             auto img = editor->createComponentSnapshot (editor->getLocalBounds(), true, 1.0f);
@@ -465,6 +509,10 @@ int main (int argc, char** argv)
         const auto atG = circle.centreOf ({ 0, rnm::findScale ("Major (Ionian)") });
         check (circle.keyAt (atG) && circle.keyAt (atG)->tonic == 0, "circle geometry: C major at the top");
         shoot (png.getSiblingFile (png.getFileNameWithoutExtension() + "-circle.png"));
+        editor->showTab (RootNoteMakerEditor::chordsTab);
+        editor->getGrid (Lane::roots).setZoom (5);
+        editor->getGrid (Lane::chords).setZoom (4);
+        shoot (png.getSiblingFile (png.getFileNameWithoutExtension() + "-zoom.png"));
     }
 
     editor.reset();

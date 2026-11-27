@@ -1063,6 +1063,17 @@ void RootNoteMakerProcessor::getStateInformation (juce::MemoryBlock& destData)
     pat.setProperty ("songSourceKey", songSourceKey.tonic * 1000 + songSourceKey.scale, nullptr);
     pat.setProperty ("bridgeKey", bridgeKey ? bridgeKey->tonic * 1000 + bridgeKey->scale : -1, nullptr);
     state.appendChild (pat, nullptr);
+    state.removeChild (state.getChildWithName ("UI"), nullptr);
+    juce::ValueTree uiTree ("UI");
+    uiTree.setProperty ("width", ui.width, nullptr);
+    uiTree.setProperty ("height", ui.height, nullptr);
+    uiTree.setProperty ("scale", ui.scale, nullptr);
+    for (int i = 0; i < 2; ++i)
+    {
+        uiTree.setProperty ("zoom" + juce::String (i), ui.zoom[i], nullptr);
+        uiTree.setProperty ("top" + juce::String (i), ui.topPitch[i], nullptr);
+    }
+    state.appendChild (uiTree, nullptr);
     juce::MemoryOutputStream out (destData, false);
     state.writeToStream (out);
 }
@@ -1074,6 +1085,18 @@ void RootNoteMakerProcessor::setStateInformation (const void* data, int sizeInBy
         return;
     auto pat = state.getChildWithName ("Pattern");
     state.removeChild (pat, nullptr);
+    if (auto uiTree = state.getChildWithName ("UI"); uiTree.isValid())
+    {
+        ui.width = juce::jlimit (600, 4000, (int) uiTree.getProperty ("width", ui.width));
+        ui.height = juce::jlimit (400, 3000, (int) uiTree.getProperty ("height", ui.height));
+        ui.scale = juce::jlimit (0.5f, 2.5f, (float) uiTree.getProperty ("scale", ui.scale));
+        for (int i = 0; i < 2; ++i)
+        {
+            ui.zoom[i] = juce::jlimit (0, 8, (int) uiTree.getProperty ("zoom" + juce::String (i), 0));
+            ui.topPitch[i] = (float) uiTree.getProperty ("top" + juce::String (i), -1.0f);
+        }
+        state.removeChild (uiTree, nullptr);
+    }
     apvts.replaceState (state);
     // replaceState fires parameter callbacks; apply the pattern after them.
     handleUpdateNowIfNeeded();
